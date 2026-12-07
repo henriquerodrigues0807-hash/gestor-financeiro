@@ -45,7 +45,10 @@ import {
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
+// No bundle CJS do Netlify, `import.meta.url` vira undefined — usar fallback.
+const __filename = import.meta.url
+  ? fileURLToPath(import.meta.url)
+  : path.resolve(process.cwd());
 const __dirname = path.dirname(__filename);
 
 export const app = express();
