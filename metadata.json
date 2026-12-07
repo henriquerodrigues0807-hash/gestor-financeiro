@@ -1,0 +1,6 @@
+{
+  "name": "Gestor Financeiro Pessoal",
+  "description": "Aplicativo moderno de gestão financeira pessoal com controle de receitas, despesas, contas a pagar, saldos e relatórios.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

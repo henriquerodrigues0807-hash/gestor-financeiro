@@ -1,0 +1,21 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  node_bundler = "esbuild"
+
+# API do app: toda rota /api/* vira a function serverless que embrulha o Express
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/:splat"
+  status = 200
+
+# SPA: qualquer outra rota serve o index.html
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
