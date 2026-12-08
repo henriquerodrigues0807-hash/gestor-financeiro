@@ -1050,19 +1050,23 @@ function authMiddleware(req: express.Request, res: express.Response, next: expre
 // AUTH API ROUTES
 // ============================================================================
 
-app.get('/api/health', async (_req, res) => {
+app.get('/api/health', async (req, res) => {
   // Diagnostico: 'ativo' = gravando no Netlify Blobs (persiste entre
   // instancias); 'local' = so em memoria (dados somem a cada instancia nova).
+  // ?w=1 grava um marker novo; sem parametro, apenas le o ultimo marker
+  // (para medir o drift de consistencia do edge access).
   const store = await getBlobStore();
   let write = 'skip';
   let read = 'skip';
   if (store) {
     try {
-      const marker = { at: Date.now() };
-      await store.setJSON('_health_marker', marker);
-      write = 'ok';
+      if (req.query.w === '1') {
+        const marker = { at: Date.now() };
+        await store.setJSON('_health_marker', marker);
+        write = 'gravado:' + marker.at;
+      }
       const back: any = await store.get('_health_marker', { type: 'json' });
-      read = back && back.at === marker.at ? 'ok' : 'nao-leu';
+      read = back && typeof back.at === 'number' ? 'encontrado:' + back.at : 'nao-leu';
     } catch (err: any) {
       write = 'erro: ' + ((err && err.message) || err);
       read = write;
@@ -1073,6 +1077,10 @@ app.get('/api/health', async (_req, res) => {
     blobs: store ? 'ativo' : 'local',
     write,
     read,
+    age: (() => {
+      const m = String(read).split(':')[1];
+      return m ? Math.round((Date.now() - Number(m)) / 1000) + 's' : '-';
+    })(),
     hydrated: blobHydrated,
     users: Array.isArray(db.users) ? db.users.length : -1,
     instance: INSTANCE_ID,
