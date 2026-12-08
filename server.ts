@@ -83,6 +83,9 @@ let blobStoreReady: Promise<BlobStoreLike | null> | null = null;
 let blobHydrated = false;
 let pendingBlobWrite: Promise<void> | null = null;
 let supabaseLinkCache: Record<string, string> | null = null;
+// Diagnostico: id unico da instancia (para saber se requests diferentes caem
+// na mesma instancia do Netlify ou em instancias distintas).
+const INSTANCE_ID = crypto.randomBytes(4).toString('hex');
 
 function queueBlobWrite(key: string, value: unknown): void {
   if (!blobStore) return;
@@ -1072,6 +1075,7 @@ app.get('/api/health', async (_req, res) => {
     read,
     hydrated: blobHydrated,
     users: Array.isArray(db.users) ? db.users.length : -1,
+    instance: INSTANCE_ID,
   });
 });
 
@@ -1126,6 +1130,8 @@ app.post('/api/auth/register', (req, res) => {
     },
     token: newUser.id,
     profile: newProfile,
+    persist: blobStore ? 'enfileirado' : 'SEM-BLOBS',
+    instance: INSTANCE_ID,
   });
 });
 
@@ -1141,7 +1147,10 @@ app.post('/api/auth/login', (req, res) => {
   const user = db.users.find(u => u.email === normalizedEmail && u.passwordHash === passwordHash);
 
   if (!user) {
-    return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
+    return res.status(401).json({
+      error: 'E-mail ou senha incorretos.',
+      _debug: { instance: INSTANCE_ID, users: db.users.length, hydrated: blobHydrated, hasStore: !!blobStore },
+    });
   }
 
   const profile = db.profiles.find(p => p.user_id === user.id);
