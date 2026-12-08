@@ -1046,8 +1046,11 @@ function authMiddleware(req: express.Request, res: express.Response, next: expre
 // AUTH API ROUTES
 // ============================================================================
 
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok' });
+app.get('/api/health', async (_req, res) => {
+  // Diagnostico: 'ativo' = gravando no Netlify Blobs (persiste entre
+  // instancias); 'local' = so em memoria (dados somem a cada instancia nova).
+  const store = await getBlobStore();
+  res.json({ status: 'ok', blobs: store ? 'ativo' : 'local' });
 });
 
 app.post('/api/auth/register', (req, res) => {
