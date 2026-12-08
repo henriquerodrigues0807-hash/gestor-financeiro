@@ -74,13 +74,19 @@ app.use(express.json({ limit: '10mb' }));
 type BlobStoreLike = {
   // @netlify/blobs v11 nao tem getJSON: a leitura JSON e get(key, { type: 'json' }).
   get: (key: string, options?: { type?: 'json' }) => Promise<any>;
-  setJSON: (key: string, value: unknown) => Promise<void>;
+  getWithMetadata: (key: string, options?: { type?: 'json' }) => Promise<{ data: any; etag?: string } | null>;
+  getMetadata: (key: string) => Promise<{ etag?: string } | null>;
+  set: (key: string, data: string) => Promise<{ etag?: string }>;
+  setJSON: (key: string, value: unknown) => Promise<{ etag?: string }>;
 };
 
 let fsWritable = true;
 let blobStore: BlobStoreLike | null = null;
 let blobStoreReady: Promise<BlobStoreLike | null> | null = null;
 let blobHydrated = false;
+// Etag do ultimo db lido/gravado no Blobs: permite revalidar com um HEAD
+// barato em cada requisicao em vez de baixar o banco inteiro.
+let dbEtag: string | null = null;
 let pendingBlobWrite: Promise<void> | null = null;
 let supabaseLinkCache: Record<string, string> | null = null;
 // Diagnostico: id unico da instancia (para saber se requests diferentes caem
@@ -89,7 +95,13 @@ const INSTANCE_ID = crypto.randomBytes(4).toString('hex');
 
 function queueBlobWrite(key: string, value: unknown): void {
   if (!blobStore) return;
-  const write = () => blobStore!.setJSON(key, value);
+  // Snapshot sincrono: serializa ja (antes do event loop prosseguir) para nao
+  // serializar um objeto que uma revalidacao possa trocar no meio do caminho.
+  const payload = JSON.stringify(value);
+  const write = () =>
+    blobStore!.set(key, payload).then((r: any) => {
+      if (key === 'db' && r && r.etag) dbEtag = r.etag;
+    });
   const chained = pendingBlobWrite ? pendingBlobWrite.then(write) : write();
   pendingBlobWrite = chained.catch((err: any) => {
     console.error('Falha ao gravar "' + key + '" no Netlify Blobs:', (err && err.message) || err);
@@ -114,26 +126,50 @@ function getBlobStore(): Promise<BlobStoreLike | null> {
   return blobStoreReady;
 }
 
-// Hidrata o banco do Blobs antes de qualquer rota e segura a resposta ate a
-// gravacao pendente terminar (o runtime do Netlify congelaria a funcao antes).
+// Hidrata o banco do Blobs, revalida a cada requisicao (HEAD leve por etag) e
+// segura a resposta ate a gravacao pendente terminar (o runtime do Netlify
+// congelaria a funcao antes). Sem a revalidacao, uma instancia viva ficava com
+// um snapshot velho para sempre: o usuario restaurava e "nao carregava".
 app.use(async (_req, _res, next) => {
   try {
     const store = await getBlobStore();
-    if (store && !blobHydrated) {
-      const remote = await store.get('db', { type: 'json' });
-      if (remote && Array.isArray(remote.users)) {
-        db = remote;
-        runCollectionInit();
-        repairLegacyInstallments(db);
-        console.log('Banco carregado do Netlify Blobs.');
+    if (store) {
+      if (!blobHydrated) {
+        const remote = await store.getWithMetadata('db', { type: 'json' });
+        if (remote && remote.data && Array.isArray(remote.data.users)) {
+          db = remote.data;
+          dbEtag = remote.etag || null;
+          runCollectionInit();
+          repairLegacyInstallments(db);
+          console.log('Banco carregado do Netlify Blobs.');
+        } else {
+          // Chave inexistente (primeiro uso): mantem a semente local e grava.
+          dbEtag = (remote && remote.etag) || null;
+        }
+        supabaseLinkCache = (await store.get('supabase_link', { type: 'json' })) || {};
+        blobHydrated = true;
+      } else {
+        // Revalidacao: so baixa o banco inteiro se o etag mudou (outra
+        // instancia gravou). HEAD e barato e roda em toda requisicao.
+        const head = await store.getMetadata('db');
+        if (head && head.etag && head.etag !== dbEtag) {
+          const fresh = await store.get('db', { type: 'json' });
+          if (fresh && Array.isArray(fresh.users)) {
+            db = fresh;
+            dbEtag = head.etag;
+            runCollectionInit();
+            repairLegacyInstallments(db);
+            console.log('Banco atualizado do Netlify Blobs (etag mudou).');
+          }
+        }
       }
-      supabaseLinkCache = (await store.get('supabase_link', { type: 'json' })) || {};
-      blobHydrated = true;
     }
   } catch (err: any) {
     console.error('Falha ao hidratar banco do Blobs:', (err && err.message) || err);
+    // Nao marca como hidratado: a proxima requisicao tenta de novo. Se
+    // marcasse, a instancia usaria a semente local para sempre e a gravacao
+    // seguinte sobrescreveria o Blobs com dados velhos.
     blobStore = null;
-    blobHydrated = true;
   }
   next();
 });
