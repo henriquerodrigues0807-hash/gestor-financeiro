@@ -76,7 +76,7 @@ type BlobStoreLike = {
   get: (key: string, options?: { type?: 'json' }) => Promise<any>;
   getWithMetadata: (key: string, options?: { type?: 'json' }) => Promise<{ data: any; etag?: string } | null>;
   getMetadata: (key: string) => Promise<{ etag?: string } | null>;
-  set: (key: string, data: string) => Promise<{ etag?: string }>;
+  set: (key: string, data: string, options?: { onlyIfMatch?: string }) => Promise<{ etag?: string; modified?: boolean }>;
   setJSON: (key: string, value: unknown) => Promise<{ etag?: string }>;
 };
 
@@ -93,15 +93,69 @@ let supabaseLinkCache: Record<string, string> | null = null;
 // na mesma instancia do Netlify ou em instancias distintas).
 const INSTANCE_ID = crypto.randomBytes(4).toString('hex');
 
+// Une a copia remota (gravada por outra instancia) com a local (que tem a
+// mutacao desta requisicao): itens com id sao unidos por id vencendo a local;
+// itens so no remoto sao mantidos. Evita que a segunda gravacao apague a
+// primeira quando o compare-and-swap detecta conflito.
+function mergeDatabaseSnapshot(remote: any, local: any): any {
+  if (!remote || typeof remote !== 'object' || !Array.isArray(remote.users)) return local;
+  if (!local || typeof local !== 'object' || !Array.isArray(local.users)) return remote;
+  const merged: any = { ...remote, ...local };
+  for (const key of Object.keys(local)) {
+    const l = local[key];
+    const r = remote[key];
+    if (!Array.isArray(l) || !Array.isArray(r)) continue;
+    const byId = new Map<string, any>();
+    const semId: any[] = [];
+    for (const item of r) {
+      if (item && item.id != null) byId.set(String(item.id), item);
+      else semId.push(item);
+    }
+    for (const item of l) {
+      if (item && item.id != null) byId.set(String(item.id), item); // local vence
+      else semId.push(item);
+    }
+    merged[key] = [...byId.values(), ...semId];
+  }
+  for (const key of Object.keys(remote)) {
+    if (!(key in local)) merged[key] = remote[key];
+  }
+  return merged;
+}
+
 function queueBlobWrite(key: string, value: unknown): void {
   if (!blobStore) return;
   // Snapshot sincrono: serializa ja (antes do event loop prosseguir) para nao
   // serializar um objeto que uma revalidacao possa trocar no meio do caminho.
   const payload = JSON.stringify(value);
-  const write = () =>
-    blobStore!.set(key, payload).then((r: any) => {
-      if (key === 'db' && r && r.etag) dbEtag = r.etag;
-    });
+  const write = async () => {
+    const store = blobStore!;
+    if (key !== 'db') {
+      await store.set(key, payload);
+      return;
+    }
+    // Compare-and-swap: grava so se ninguem alterou desde a ultima leitura.
+    let r: any = dbEtag ? await store.set(key, payload, { onlyIfMatch: dbEtag }) : await store.set(key, payload);
+    if (r && r.etag) dbEtag = r.etag;
+    if (r && r.modified === false) {
+      // Outra instancia gravou primeiro: re-le, mescla e tenta uma vez.
+      const head = await store.getMetadata('db');
+      const fresh = head ? await store.get('db', { type: 'json' }) : null;
+      if (!head || !head.etag || !fresh) {
+        console.warn('Conflito de gravacao no Blobs sem copia para mesclar; mantendo a local.');
+        return;
+      }
+      const merged = mergeDatabaseSnapshot(fresh, JSON.parse(payload));
+      db = merged;
+      dbEtag = head.etag;
+      const mergedPayload = JSON.stringify(merged);
+      r = await store.set(key, mergedPayload, { onlyIfMatch: head.etag });
+      if (r && r.etag) dbEtag = r.etag;
+      if (r && r.modified === false) {
+        console.warn('Conflito de gravacao no Blobs persistiu (duas instancias gravando ao mesmo tempo).');
+      }
+    }
+  };
   const chained = pendingBlobWrite ? pendingBlobWrite.then(write) : write();
   pendingBlobWrite = chained.catch((err: any) => {
     console.error('Falha ao gravar "' + key + '" no Netlify Blobs:', (err && err.message) || err);
@@ -143,8 +197,9 @@ app.use(async (_req, _res, next) => {
           repairLegacyInstallments(db);
           console.log('Banco carregado do Netlify Blobs.');
         } else {
-          // Chave inexistente (primeiro uso): mantem a semente local e grava.
+          // Chave inexistente (primeiro uso): materializa a semente local.
           dbEtag = (remote && remote.etag) || null;
+          saveDatabase(db, { touchMutation: false });
         }
         supabaseLinkCache = (await store.get('supabase_link', { type: 'json' })) || {};
         blobHydrated = true;
@@ -170,6 +225,10 @@ app.use(async (_req, _res, next) => {
     // marcasse, a instancia usaria a semente local para sempre e a gravacao
     // seguinte sobrescreveria o Blobs com dados velhos.
     blobStore = null;
+    // Zera a promise tambem: sem isto o getBlobStore devolve a promise velha
+    // sem re-setar blobStore e queueBlobWrite sairia no if (!blobStore),
+    // perdendo toda gravacao ate o processo reiniciar.
+    blobStoreReady = null;
   }
   next();
 });
