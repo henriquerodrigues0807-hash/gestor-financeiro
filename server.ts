@@ -1050,7 +1050,28 @@ app.get('/api/health', async (_req, res) => {
   // Diagnostico: 'ativo' = gravando no Netlify Blobs (persiste entre
   // instancias); 'local' = so em memoria (dados somem a cada instancia nova).
   const store = await getBlobStore();
-  res.json({ status: 'ok', blobs: store ? 'ativo' : 'local' });
+  let write = 'skip';
+  let read = 'skip';
+  if (store) {
+    try {
+      const marker = { at: Date.now() };
+      await store.setJSON('_health_marker', marker);
+      write = 'ok';
+      const back: any = await store.getJSON('_health_marker');
+      read = back && back.at === marker.at ? 'ok' : 'nao-leu';
+    } catch (err: any) {
+      write = 'erro: ' + ((err && err.message) || err);
+      read = write;
+    }
+  }
+  res.json({
+    status: 'ok',
+    blobs: store ? 'ativo' : 'local',
+    write,
+    read,
+    hydrated: blobHydrated,
+    users: Array.isArray(db.users) ? db.users.length : -1,
+  });
 });
 
 app.post('/api/auth/register', (req, res) => {
