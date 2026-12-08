@@ -72,7 +72,8 @@ app.use(express.json({ limit: '10mb' }));
 // vivem em Netlify Blobs. Fora do Netlify a deteccao falha e o arquivo local
 // continua sendo a fonte da verdade.
 type BlobStoreLike = {
-  getJSON: (key: string) => Promise<any>;
+  // @netlify/blobs v11 nao tem getJSON: a leitura JSON e get(key, { type: 'json' }).
+  get: (key: string, options?: { type?: 'json' }) => Promise<any>;
   setJSON: (key: string, value: unknown) => Promise<void>;
 };
 
@@ -116,14 +117,14 @@ app.use(async (_req, _res, next) => {
   try {
     const store = await getBlobStore();
     if (store && !blobHydrated) {
-      const remote = await store.getJSON('db');
+      const remote = await store.get('db', { type: 'json' });
       if (remote && Array.isArray(remote.users)) {
         db = remote;
         runCollectionInit();
         repairLegacyInstallments(db);
         console.log('Banco carregado do Netlify Blobs.');
       }
-      supabaseLinkCache = (await store.getJSON('supabase_link')) || {};
+      supabaseLinkCache = (await store.get('supabase_link', { type: 'json' })) || {};
       blobHydrated = true;
     }
   } catch (err: any) {
@@ -1057,7 +1058,7 @@ app.get('/api/health', async (_req, res) => {
       const marker = { at: Date.now() };
       await store.setJSON('_health_marker', marker);
       write = 'ok';
-      const back: any = await store.getJSON('_health_marker');
+      const back: any = await store.get('_health_marker', { type: 'json' });
       read = back && back.at === marker.at ? 'ok' : 'nao-leu';
     } catch (err: any) {
       write = 'erro: ' + ((err && err.message) || err);
