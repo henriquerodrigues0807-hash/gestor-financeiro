@@ -123,6 +123,9 @@ function computeAccountBalanceInternal(
 
   // 4. Soma das parcelas do mês atual/selecionado
   let parcelasMesAtualCents = 0;
+  // Parcelas que pertencem EXCLUSIVAMENTE ao mês de referência (para a auditoria mostrar
+  // "parcelas do mês" e não o acumulado de todas as parcelas até o mês).
+  let parcelasMesCorrenteCents = 0;
 
   const normDescBase = normInstallmentDescBase;
   const deductedPendingParcelas: BalanceParcelaInput[] = [];
@@ -239,6 +242,7 @@ function computeAccountBalanceInternal(
           // Debits only this specific installment month without blocking future parcelas of the same compra_id
           if (txYearMonth <= targetYearMonth) {
             parcelasMesAtualCents += txAmountCents;
+            if (txYearMonth === targetYearMonth) parcelasMesCorrenteCents += txAmountCents;
             if (groupId) {
               accountedInstallmentMonths.add(`${groupId}::${txYearMonth}`);
               if (instNum > 0) accountedInstallmentNums.add(`${groupId}::${instNum}`);
@@ -273,6 +277,7 @@ function computeAccountBalanceInternal(
             // Number of installments realized up to target month
             const monthsToCount = Math.min(diffMonths + 1, totalInst);
             parcelasMesAtualCents += singleInstallmentCents * monthsToCount;
+            if (diffMonths === 0) parcelasMesCorrenteCents += singleInstallmentCents;
             if (groupId) accountedInstallmentKeys.add(groupId);
             if (tx.id && tx.id !== groupId) accountedInstallmentKeys.add(tx.id);
             if (txBase) accountedInstallmentDescMonths.add(`${tx.account_id}::${txYearMonth}::${txBase}`);
@@ -303,6 +308,7 @@ function computeAccountBalanceInternal(
 
       const pAmountCents = Math.round((Number(p.valor) || 0) * 100);
       parcelasMesAtualCents += pAmountCents;
+      if (pMonth === targetYearMonth) parcelasMesCorrenteCents += pAmountCents;
       if (p.status === 'pendente') {
         deductedPendingParcelas.push(p);
       }
@@ -316,7 +322,7 @@ function computeAccountBalanceInternal(
   return {
     balanceCents: Math.round(saldoFinalCents),
     deductedPendingParcelas,
-    parcelasMesDeductedCents: parcelasMesAtualCents,
+    parcelasMesDeductedCents: parcelasMesCorrenteCents,
   };
 }
 
@@ -1274,6 +1280,15 @@ export function calculateForwardProjection(
       .trim()
       .toLowerCase();
 
+  // Uma série recorrente vale uma vez por mês na projeção: as cópias criadas pela replicação
+  // também ficam com is_recurring e, somadas, inflam a projeção a cada mês de histórico.
+  const recurringPorSerie = new Map<string, Transaction>();
+  for (const tx of recurringTxs) {
+    const chaveSerie = `${normalizeText(tx.description)}|${tx.type}|${getTxAmountCents(tx)}|${tx.account_id || ''}`;
+    if (!recurringPorSerie.has(chaveSerie)) recurringPorSerie.set(chaveSerie, tx);
+  }
+  const recurringTxsUnicos = Array.from(recurringPorSerie.values());
+
   /**
    * Soma o valor esperado de fluxo recorrente no mês informado.
    * `concreteDescriptors` contém as descrições já representadas no mês por um lançamento concreto
@@ -1286,7 +1301,7 @@ export function calculateForwardProjection(
     concreteDescriptors?: Set<string>
   ): number => {
     let total = 0;
-    for (const tx of recurringTxs) {
+    for (const tx of recurringTxsUnicos) {
       if (tx.type !== targetType) continue;
       const desc = normalizeText(tx.description);
       if (concreteDescriptors && desc && concreteDescriptors.has(desc)) continue;

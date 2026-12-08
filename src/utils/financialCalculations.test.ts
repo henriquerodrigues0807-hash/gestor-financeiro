@@ -1739,7 +1739,8 @@ test('Regressão: transação legada com id igual ao compra_id não anula a parc
   assert.equal(saldo, -110);
 
   const summary = calculateWalletBalancesSummary([acc], transactions, '2026-12', parcelas);
-  assert.equal(summary.parcelasMesDeductedTotal, 110);
+  // "Parcelas do mês" = só o que pertence a dezembro (55); a de novembro é de novembro.
+  assert.equal(summary.parcelasMesDeductedTotal, 55);
   assert.equal(summary.deductedPendingParcelas.length, 1);
 });
 
@@ -1758,6 +1759,28 @@ test('Regressão: projeção não soma fluxo recorrente em cima de lançamento p
   assert.equal(forward.months[1].projectedExpenses, 140);
   // Dezembro (mês 0) não tem obrigação pendente própria.
   assert.equal(forward.months[0].projectedExpenses, 0);
+});
+
+test('Regressão: projeção conta cada série recorrente uma vez por mês (cópias históricas não somam)', () => {
+  const base = {
+    user_id: 'u1', account_id: 'a1', amount: 140, type: 'despesa' as const,
+    payment_method: 'pix', is_recurring: true, recurrence_period: 'mensal', created_at: '', updated_at: '',
+  };
+  // Duas cópias da mesma série ("luz") já realizadas em meses diferentes: a replicação marca
+  // todas com is_recurring, e sem deduplicação a projeção somava a mesma obrigação todo mês.
+  const copias = [
+    { ...base, id: 'rec-nov', description: 'luz', transaction_date: '2026-11-16', status: 'realizado' },
+    { ...base, id: 'rec-dez', description: 'luz', transaction_date: '2026-12-16', status: 'realizado' },
+  ] as any[];
+
+  const forward = calculateForwardProjection(1000, 0, copias, [], 12, 2026, []);
+  assert.equal(forward.months[1].projectedExpenses, 140); // e não 280
+  assert.equal(forward.months[2].projectedExpenses, 140);
+
+  // Séries diferentes continuam somando normalmente.
+  const duasSeries = [...copias, { ...base, id: 'rec-aluguel', description: 'Aluguel', amount: 500, transaction_date: '2026-11-01', status: 'realizado' }] as any[];
+  const forward2 = calculateForwardProjection(1000, 0, duasSeries, [], 12, 2026, []);
+  assert.equal(forward2.months[1].projectedExpenses, 640); // 140 (luz) + 500 (aluguel)
 });
 
 test('Regressão: fluxo do mês respeita corte de data e não conta lançamento futuro', () => {
