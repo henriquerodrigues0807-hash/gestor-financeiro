@@ -1153,6 +1153,7 @@ app.get('/api/health', async (req, res) => {
   const store = await getBlobStore();
   let write = 'skip';
   let read = 'skip';
+  let cas: any = null;
   if (store) {
     try {
       if (req.query.w === '1') {
@@ -1162,9 +1163,22 @@ app.get('/api/health', async (req, res) => {
       }
       const back: any = await store.get('_health_marker', { type: 'json' });
       read = back && typeof back.at === 'number' ? 'encontrado:' + back.at : 'nao-leu';
+      if (req.query.cas === '1') {
+        // Testa se o if-match funciona neste acesso (edge): uma gravacao com
+        // etag errado tem que ser recusada e uma com o etag certo tem que passar.
+        const wrong = await store.set('_cas_test', 'x', { onlyIfMatch: '"etag-que-nao-existe-123"' });
+        const plain = await store.set('_cas_test', 'y');
+        const good = plain.etag ? await store.set('_cas_test', 'z', { onlyIfMatch: plain.etag }) : null;
+        cas = {
+          recusouErrado: wrong.modified === false,
+          etagGravado: plain.etag || null,
+          passouComEtagCerto: good ? good.modified === true : null,
+        };
+      }
     } catch (err: any) {
       write = 'erro: ' + ((err && err.message) || err);
       read = write;
+      if (req.query.cas === '1') cas = { erro: (err && err.message) || String(err) };
     }
   }
   res.json({
@@ -1172,6 +1186,7 @@ app.get('/api/health', async (req, res) => {
     blobs: store ? 'ativo' : 'local',
     write,
     read,
+    cas,
     age: (() => {
       const m = String(read).split(':')[1];
       return m ? Math.round((Date.now() - Number(m)) / 1000) + 's' : '-';
