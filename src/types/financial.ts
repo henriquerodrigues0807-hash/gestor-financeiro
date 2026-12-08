@@ -129,6 +129,8 @@ export interface WalletConsolidatedSummary {
   negativeWalletsCount: number;
   zeroWalletsCount: number;
   consolidatedBalance: number;
+  /** Parcelas/parcelamentos que o saldo do mês realmente descontou (mesmo critério do cálculo). */
+  parcelasMesDeductedTotal: number;
   accountBalances: WalletBalanceSummaryItem[];
 }
 
@@ -160,6 +162,8 @@ export interface AccountsOverviewSummary {
   kpis: MonthlyKPIs;
   totalSaldoInicial: number;
   parcelasMesAtualTotal: number;
+  /** Parcelas do mês efetivamente descontadas no saldo consolidado (mesma fonte do cálculo). */
+  parcelasMesDeductedTotal: number;
   parcelasFuturasTotal: number;
   parcelasFuturasCount: number;
   saldoAposParcelasFuturas: number;

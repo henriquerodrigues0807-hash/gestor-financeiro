@@ -63,6 +63,14 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  // Regra aprovada (data futura): movimentação agendada nasce "pendente" e vira realizada no dia.
+  const hojeStr = new Date().toISOString().split('T')[0];
+  const dataFutura = date > hojeStr;
+
+  useEffect(() => {
+    if (dataFutura && status === 'realizado') setStatus('pendente');
+  }, [dataFutura, status]);
+
   useEffect(() => {
     if (initialData) {
       setType(initialData.type);
@@ -123,7 +131,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
         category_id: categoryId || undefined,
         transaction_date: date,
         payment_method: paymentMethod,
-        status,
+        status: dataFutura ? 'pendente' : status,
         notes: notes.trim() || undefined,
       });
       onClose();
@@ -304,6 +312,11 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
                 <option value="realizado">Realizado (Efetivado)</option>
                 <option value="pendente">Pendente (Agendado)</option>
               </select>
+              {dataFutura && (
+                <p className="text-[10px] text-amber-300 leading-tight">
+                  Data futura: salva como Pendente e efetivada no dia da data.
+                </p>
+              )}
             </div>
           </div>
 

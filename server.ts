@@ -1011,8 +1011,35 @@ function processarViradaMesServidor(userId?: string): number {
     }
   }
   const reconciled = reconcileInstallmentsInDatabase(db, userId);
-  if (alteradas > 0 || reconciled) {
-    saveDatabase(db, { touchMutation: alteradas > 0, userId });
+  // Regra aprovada (data futura nasce "pendente"): quando a data chega, o agendamento vira realizado.
+  const realizadas = realizarPendenciasVencidas(userId);
+  if (alteradas > 0 || reconciled || realizadas > 0) {
+    saveDatabase(db, { touchMutation: alteradas > 0 || realizadas > 0, userId });
+  }
+  return alteradas + realizadas;
+}
+
+/**
+ * Efetiva movimentações pendentes cuja data já chegou (agendamentos futuros criados como "pendente").
+ * Não toca em dívida com conta a pagar em aberto: ela continua pendente até o pagamento — mesma
+ * filosofia de processarViradaMesServidor, que só marca parcelas que já venceram.
+ */
+function realizarPendenciasVencidas(userId?: string): number {
+  const hojeStr = new Date().toISOString().split('T')[0];
+  let alteradas = 0;
+  for (const t of db.transactions || []) {
+    if (t.deleted_at || t.status !== 'pendente') continue;
+    if (userId && t.user_id !== userId) continue;
+    const dataStr = String(t.transaction_date || '').split('T')[0];
+    if (!dataStr || dataStr > hojeStr) continue;
+    const dividaEmAberto = (db.payable_items || []).some(
+      p => !p.deleted_at && p.status === 'pendente' && p.transaction_id === t.id
+    );
+    if (dividaEmAberto) continue;
+    t.status = 'realizado';
+    t.effective_date = t.effective_date || t.transaction_date;
+    t.updated_at = new Date().toISOString();
+    alteradas++;
   }
   return alteradas;
 }
@@ -1719,7 +1746,8 @@ app.post('/api/financial/transactions', authMiddleware, (req, res) => {
 
   // If this is a new installment purchase (total amount divided by N installments)
   if (isInstallmentCreation && numTotalInstallments > 1 && (type === 'despesa' || type === 'receita')) {
-    const initialStatus = (status as 'realizado' | 'pendente') || 'realizado';
+    const initialStatus: 'realizado' | 'pendente' =
+      txDate > now.split('T')[0] ? 'pendente' : ((status as 'realizado' | 'pendente') || 'realizado');
     const totalPurchaseAmount = req.body.total_amount
       ? parseAnyCurrency(req.body.total_amount)
       : numAmount;
@@ -1751,12 +1779,17 @@ app.post('/api/financial/transactions', authMiddleware, (req, res) => {
     });
   }
 
+  // Regra aprovada (data futura): movimentação agendada nasce "pendente" e só vira realizada no dia.
+  const hojeStr = now.split('T')[0];
+  const statusEfetivo: 'realizado' | 'pendente' =
+    txDate > hojeStr ? 'pendente' : ((status as 'realizado' | 'pendente') || 'realizado');
+
   // Single transaction (or editing specific installment)
   const txId = crypto.randomUUID();
   let payableId: string | undefined = undefined;
 
   // Mirror pending despesa in payable_items so it appears in Contas a Pagar
-  if (status === 'pendente' && type === 'despesa') {
+  if (statusEfetivo === 'pendente' && type === 'despesa') {
     payableId = crypto.randomUUID();
     db.payable_items = db.payable_items || [];
     db.payable_items.push({
@@ -1788,7 +1821,7 @@ app.post('/api/financial/transactions', authMiddleware, (req, res) => {
     transaction_date: txDate,
     effective_date: effective_date || undefined,
     payment_method: payment_method || 'outro',
-    status: (status as 'realizado' | 'pendente') || 'realizado',
+    status: statusEfetivo,
     notes: notes ? notes.trim() : undefined,
     payee: payee ? payee.trim() : undefined,
     tags: Array.isArray(tags) ? tags : undefined,
@@ -2508,7 +2541,8 @@ app.post('/api/financial/recurring/replicate', authMiddleware, (req, res) => {
         type: template.type,
         transaction_date: targetDate,
         payment_method: template.payment_method,
-        status: template.status || 'realizado',
+        // Regra aprovada (data futura): cópia agendada nasce "pendente" e vira realizada no dia.
+        status: targetDate > now.split('T')[0] ? 'pendente' : template.status || 'realizado',
         notes: template.notes,
         is_recurring: true,
         recurrence_period: (template as any).recurrence_period || 'mensal',

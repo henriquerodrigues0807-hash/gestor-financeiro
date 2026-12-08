@@ -100,7 +100,7 @@ function computeAccountBalanceInternal(
   transactions: BalanceTxInput[],
   referenceDateStr?: string,
   parcelas?: BalanceParcelaInput[]
-): { balanceCents: number; deductedPendingParcelas: BalanceParcelaInput[] } {
+): { balanceCents: number; deductedPendingParcelas: BalanceParcelaInput[]; parcelasMesDeductedCents: number } {
   const initialBaseDate = account.initial_balance_date || '1970-01-01';
 
   // Target month in "YYYY-MM" format
@@ -243,7 +243,10 @@ function computeAccountBalanceInternal(
               accountedInstallmentMonths.add(`${groupId}::${txYearMonth}`);
               if (instNum > 0) accountedInstallmentNums.add(`${groupId}::${instNum}`);
             }
-            if (tx.id) accountedInstallmentKeys.add(tx.id);
+            // Nunca registrar tx.id como "compra inteira já contabilizada" quando ele É o próprio
+            // compra_id (transação legada adotada pelo motor de parcelamento): senão TODAS as parcelas
+            // da compra seriam ignoradas, inclusive a do mês corrente (financialCalculations #293).
+            if (tx.id && tx.id !== groupId) accountedInstallmentKeys.add(tx.id);
             if (txBase) accountedInstallmentDescMonths.add(`${tx.account_id}::${txYearMonth}::${txBase}`);
           }
         } else {
@@ -271,7 +274,7 @@ function computeAccountBalanceInternal(
             const monthsToCount = Math.min(diffMonths + 1, totalInst);
             parcelasMesAtualCents += singleInstallmentCents * monthsToCount;
             if (groupId) accountedInstallmentKeys.add(groupId);
-            if (tx.id) accountedInstallmentKeys.add(tx.id);
+            if (tx.id && tx.id !== groupId) accountedInstallmentKeys.add(tx.id);
             if (txBase) accountedInstallmentDescMonths.add(`${tx.account_id}::${txYearMonth}::${txBase}`);
           }
         }
@@ -313,6 +316,7 @@ function computeAccountBalanceInternal(
   return {
     balanceCents: Math.round(saldoFinalCents),
     deductedPendingParcelas,
+    parcelasMesDeductedCents: parcelasMesAtualCents,
   };
 }
 
@@ -345,17 +349,25 @@ export function calculateWalletBalancesSummary(
   let negativeWalletsAbsCents = 0;
   let negativeWalletsCount = 0;
   let zeroWalletsCount = 0;
+  // Parcelas/parcelamentos que o saldo do mês realmente descontou (mesmo critério do cálculo),
+  // para a Auditoria de Saldos exibir o mesmo número que o saldo usa.
+  let parcelasMesDeductedCents = 0;
 
   const accountBalances: WalletBalanceSummaryItem[] = [];
   const deductedPendingParcelas: BalanceParcelaInput[] = [];
 
   for (const acc of activeAccounts) {
-    const { balanceCents, deductedPendingParcelas: accDeducted } = computeAccountBalanceInternal(
+    const {
+      balanceCents,
+      deductedPendingParcelas: accDeducted,
+      parcelasMesDeductedCents: accParcelasMesCents,
+    } = computeAccountBalanceInternal(
       acc,
       transactions,
       referenceDateStr,
       parcelas
     );
+    parcelasMesDeductedCents += accParcelasMesCents;
     const balance = balanceCents / 100;
     let classification: 'positive' | 'negative' | 'zero' = 'zero';
 
@@ -395,6 +407,7 @@ export function calculateWalletBalancesSummary(
     negativeWalletsCount,
     zeroWalletsCount,
     consolidatedBalance: Math.round(consolidatedCents) / 100,
+    parcelasMesDeductedTotal: Math.round(parcelasMesDeductedCents) / 100,
     accountBalances,
     deductedPendingParcelas,
   };
@@ -424,12 +437,21 @@ export interface PeriodFlowSummary {
 /**
  * Single cent-accurate source of truth for period revenue, expenses, result, and savings rate.
  * Transferencias are strictly excluded from revenue and expenses per PRD v2.6 5.4.
+ *
+ * @param referenceDateStr Corte de data (YYYY-MM-DD). Movimentações realizadas depois do corte não
+ *   entram no período. Sem corte explícito, usa a data de hoje — lançamento com data futura não
+ *   infla o mês corrente. Um valor sem dia (ex.: '2026-12') é ignorado e vale o corte de hoje.
  */
 export function calculatePeriodFlowSummary(
   transactions: Transaction[],
   month?: number,
-  year?: number
+  year?: number,
+  referenceDateStr?: string
 ): PeriodFlowSummary {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const cutoffDateStr =
+    referenceDateStr && referenceDateStr.length >= 10 ? referenceDateStr.slice(0, 10) : todayStr;
+
   let revenueCents = 0;
   let expenseCents = 0;
   let realizedCount = 0;
@@ -439,6 +461,10 @@ export function calculatePeriodFlowSummary(
     const ym = extractSafeYearMonth(tx.transaction_date);
     if (year !== undefined && (!ym || ym.year !== year)) continue;
     if (month !== undefined && (!ym || ym.month !== month)) continue;
+
+    // Corte de data: não contabiliza movimentação realizada com data posterior ao corte.
+    const txDateStr = String(tx.transaction_date || '').split('T')[0];
+    if (txDateStr && txDateStr > cutoffDateStr) continue;
 
     realizedCount += 1;
     const valCents = getTxAmountCents(tx);
@@ -631,7 +657,7 @@ export function calculateMonthlyKPIs(
     parcelas
   );
 
-  const flow = calculatePeriodFlowSummary(transactions, month, year);
+  const flow = calculatePeriodFlowSummary(transactions, month, year, referenceDateStr);
   const obligations = summarizePendingObligationsForCompetence(
     payables,
     transactions,
@@ -690,7 +716,7 @@ export function calculateAccountsOverview(
     parcelas
   );
   const kpis = calculateMonthlyKPIs(accounts, transactions, payables, month, year, referenceDateStr, parcelas);
-  const flow = calculatePeriodFlowSummary(transactions, month, year);
+  const flow = calculatePeriodFlowSummary(transactions, month, year, referenceDateStr);
 
   const activeAccountIds = new Set(walletSummary.accountBalances.map(b => b.account.id));
 
@@ -734,11 +760,13 @@ export function calculateAccountsOverview(
       negativeWalletsCount: walletSummary.negativeWalletsCount,
       zeroWalletsCount: walletSummary.zeroWalletsCount,
       consolidatedBalance: walletSummary.consolidatedBalance,
+      parcelasMesDeductedTotal: walletSummary.parcelasMesDeductedTotal,
       accountBalances: walletSummary.accountBalances,
     },
     kpis,
     totalSaldoInicial: Math.round(totalSaldoInicialCents) / 100,
     parcelasMesAtualTotal: Math.round(parcelasMesAtualCents) / 100,
+    parcelasMesDeductedTotal: walletSummary.parcelasMesDeductedTotal,
     parcelasFuturasTotal: Math.round(parcelasFuturasCents) / 100,
     parcelasFuturasCount,
     saldoAposParcelasFuturas: Math.round(saldoAposParcelasFuturasCents) / 100,
@@ -1237,10 +1265,31 @@ export function calculateForwardProjection(
     tx => !tx.deleted_at && tx.is_recurring && tx.type !== 'transferencia'
   );
 
-  const getRecurringCentsForMonth = (targetMonth: number, targetType: 'receita' | 'despesa'): number => {
+  // Normalização de texto usada pela deduplicação (antes das funções que dependem dela)
+  const normalizeText = (text?: string): string =>
+    String(text || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+
+  /**
+   * Soma o valor esperado de fluxo recorrente no mês informado.
+   * `concreteDescriptors` contém as descrições já representadas no mês por um lançamento concreto
+   * (conta a pagar, movimentação pendente ou parcela): o recorrente correspondente é pulado para não
+   * contar duas vezes a mesma obrigação/receita na projeção.
+   */
+  const getRecurringCentsForMonth = (
+    targetMonth: number,
+    targetType: 'receita' | 'despesa',
+    concreteDescriptors?: Set<string>
+  ): number => {
     let total = 0;
     for (const tx of recurringTxs) {
       if (tx.type !== targetType) continue;
+      const desc = normalizeText(tx.description);
+      if (concreteDescriptors && desc && concreteDescriptors.has(desc)) continue;
       const baseCents = getTxAmountCents(tx);
       const period = (tx as any).recurrence_period || 'mensal';
       if (period === 'semanal') {
@@ -1258,15 +1307,6 @@ export function calculateForwardProjection(
     }
     return total;
   };
-
-  // Deduplication helpers across payables, pending transactions, and parcelas
-  const normalizeText = (text?: string): string =>
-    String(text || '')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase();
 
   const activePayables = payables.filter(p => !p.deleted_at && p.status === 'pendente');
   const payableLinkedTxIds = new Set<string>(
@@ -1302,6 +1342,9 @@ export function calculateForwardProjection(
     // 1. Pending payables belonging to this bucket (i === 0 skips items already deducted in competence balance)
     let monthObligationsCents = 0;
     const monthPayableDescriptors: string[] = [];
+    // Descrições já cobertas no mês por um lançamento concreto (pagável, pendente ou parcela):
+    // evita somar de novo o fluxo recorrente com a mesma descrição (projeção sem bitributação).
+    const monthConcreteDescriptors = new Set<string>();
     const accountedCompraMonthKeys = new Set<string>();
     const accountedCompraNumKeys = new Set<string>();
 
@@ -1327,6 +1370,7 @@ export function calculateForwardProjection(
               if (instNum > 0) accountedCompraNumKeys.add(`${compraId}::${instNum}`);
             }
             monthPayableDescriptors.push(normalizeText(p.description));
+            monthConcreteDescriptors.add(normalizeText(p.description));
             continue;
           }
         }
@@ -1336,6 +1380,7 @@ export function calculateForwardProjection(
           : Math.round((Number(p.amount) || 0) * 100);
         monthObligationsCents += pCents;
         monthPayableDescriptors.push(normalizeText(p.description));
+        monthConcreteDescriptors.add(normalizeText(p.description));
         if (compraId) {
           accountedCompraMonthKeys.add(`${compraId}::${pYM}`);
           accountedCompraMonthKeys.add(`${compraId}::${targetYM}`);
@@ -1356,6 +1401,7 @@ export function calculateForwardProjection(
       const txYM = `${ym.year}-${String(ym.month).padStart(2, '0')}`;
       if (txYM === targetYM) {
         monthObligationsCents += getTxAmountCents(tx);
+        monthConcreteDescriptors.add(normalizeText(tx.description));
         const cid = (tx as any).compra_id || (tx as any).installment_group_id;
         if (cid) {
           accountedCompraIds.add(cid);
@@ -1381,6 +1427,7 @@ export function calculateForwardProjection(
         if (matchesPayable) continue;
 
         monthObligationsCents += Math.round((Number(parc.valor) || 0) * 100);
+        if (normDesc) monthConcreteDescriptors.add(normDesc);
       }
     }
 
@@ -1391,11 +1438,12 @@ export function calculateForwardProjection(
       const ym = extractSafeYearMonth(tx.transaction_date);
       if (ym && ym.year === y && ym.month === m) {
         pendingRevCents += getTxAmountCents(tx);
+        monthConcreteDescriptors.add(normalizeText(tx.description));
       }
     }
 
-    const recurringRevCents = getRecurringCentsForMonth(m, 'receita');
-    const recurringExpCents = getRecurringCentsForMonth(m, 'despesa');
+    const recurringRevCents = getRecurringCentsForMonth(m, 'receita', monthConcreteDescriptors);
+    const recurringExpCents = getRecurringCentsForMonth(m, 'despesa', monthConcreteDescriptors);
 
     // For Month 0 (Mês Vigente), currentTotalBalance already includes realized revenue/expenses.
     // Only remaining expected inflows (pending receitas or unrealized recurring) + pending outflows alter Base Atual.

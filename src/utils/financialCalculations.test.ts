@@ -14,6 +14,7 @@ import {
   addMonthsToDate,
   calculateCategoryBudgetStatuses,
   calculateForwardProjection,
+  calculatePeriodFlowSummary,
   filterAndSummarizeTransactions,
   filterAndSummarizePayables,
   filterDashboardRecentTransactions,
@@ -1696,6 +1697,92 @@ test('sortPendingObligationsForDashboard: orders overdue first, then selected mo
   assert.deepEqual(result.sorted.map(p => p.id), ['p-overdue', 'p-month', 'p-future']);
   assert.equal(result.periodAndOverdueCount, 2);
   assert.equal(result.periodAndOverdueTotal, 340);
+});
+
+// ---------------------------------------------------------------------------
+// Regressões das correções de Dezembro/2026 (auditoria de saldos)
+// ---------------------------------------------------------------------------
+
+test('Regressão: transação legada com id igual ao compra_id não anula a parcela do mês', () => {
+  const acc: FinancialAccount = {
+    id: 'acc-cc', user_id: 'u1', name: 'Conta Corrente Principal', account_type: 'banco',
+    initial_balance: 0, initial_balance_date: '2026-10-31', color: '#64748B', icon: 'wallet',
+    is_active: true, created_at: '', updated_at: '',
+  };
+  const compraId = '478aafd3-e925-408a-bba5-0ad5c386756d';
+
+  const transactions: Transaction[] = [
+    {
+      // Transação legada adotada pelo motor de parcelamento: o id É o próprio compra_id (caso real de produção).
+      id: compraId, user_id: 'u1', account_id: acc.id, description: 'Guarda roupa',
+      amount: 55, type: 'despesa', transaction_date: '2026-11-01', payment_method: 'pix',
+      status: 'realizado', total_installments: 11, installment_number: 1,
+      installment_group_id: compraId, compra_id: compraId, created_at: '', updated_at: '',
+    } as any,
+    {
+      // Parcela 2/11 de dezembro: agendada (pendente), não entra no fluxo do mês.
+      id: `tx-parc-${compraId}-2`, user_id: 'u1', account_id: acc.id, description: 'Guarda roupa (2/11)',
+      amount: 55, type: 'despesa', transaction_date: '2026-12-01', payment_method: 'pix',
+      status: 'pendente', total_installments: 11, installment_number: 2, total_amount: 605,
+      installment_group_id: compraId, compra_id: compraId, origem: 'parcela', created_at: '', updated_at: '',
+    } as any,
+  ];
+
+  const parcelas: any[] = [
+    { id: 'parc-gr-1', conta_id: acc.id, compra_id: compraId, numero: 1, valor: 55, mes_competencia: '2026-11', status: 'paga', descricao: 'Guarda roupa (1/11x)' },
+    { id: 'parc-gr-2', conta_id: acc.id, compra_id: compraId, numero: 2, valor: 55, mes_competencia: '2026-12', status: 'pendente', descricao: 'Guarda roupa (2/11x)' },
+  ];
+
+  // 1ª parcela realizada em nov (-55) + parcela de dez pendente (-55) = -110
+  // Sem a correção, tx.id === compra_id fazia a deduplicação pular a parcela de dez (-55).
+  const saldo = calculateAccountBalance(acc, transactions, '2026-12', parcelas);
+  assert.equal(saldo, -110);
+
+  const summary = calculateWalletBalancesSummary([acc], transactions, '2026-12', parcelas);
+  assert.equal(summary.parcelasMesDeductedTotal, 110);
+  assert.equal(summary.deductedPendingParcelas.length, 1);
+});
+
+test('Regressão: projeção não soma fluxo recorrente em cima de lançamento pendente do mesmo mês', () => {
+  const base = {
+    user_id: 'u1', account_id: 'a1', amount: 140, type: 'despesa' as const,
+    payment_method: 'pix', created_at: '', updated_at: '',
+  };
+  const transactions: Transaction[] = [
+    { ...base, id: 'tx-rec', description: 'luz', transaction_date: '2026-12-16', status: 'realizado', is_recurring: true, recurrence_period: 'mensal' } as any,
+    { ...base, id: 'tx-copia-jan', description: 'luz', transaction_date: '2027-01-16', status: 'pendente' } as any,
+  ];
+
+  const forward = calculateForwardProjection(1000, 0, transactions, [], 12, 2026, []);
+  // Janeiro já tem a cópia pendente (R$140): o recorrente do mesmo mês não pode ser somado de novo.
+  assert.equal(forward.months[1].projectedExpenses, 140);
+  // Dezembro (mês 0) não tem obrigação pendente própria.
+  assert.equal(forward.months[0].projectedExpenses, 0);
+});
+
+test('Regressão: fluxo do mês respeita corte de data e não conta lançamento futuro', () => {
+  const mk = (id: string, description: string, amount: number, type: 'receita' | 'despesa', date: string): Transaction =>
+    ({
+      id, user_id: 'u1', account_id: 'a1', description, amount, type,
+      transaction_date: date, payment_method: 'pix', status: 'realizado', created_at: '', updated_at: '',
+    }) as any;
+
+  const dez = [mk('t-receita', 'Salario Vitoria', 1670, 'receita', '2026-12-28'), mk('t-despesa', 'Facebook Ads', 60, 'despesa', '2026-12-08')];
+
+  // Com corte em 08/12: só o lançamento do dia entra.
+  const ateCorte = calculatePeriodFlowSummary(dez, 12, 2026, '2026-12-08');
+  assert.equal(ateCorte.revenue, 0);
+  assert.equal(ateCorte.expense, 60);
+  assert.equal(ateCorte.result, -60);
+
+  // Com corte no fim do mês, o lançamento futuro conta.
+  const mesInteiro = calculatePeriodFlowSummary(dez, 12, 2026, '2026-12-31');
+  assert.equal(mesInteiro.revenue, 1670);
+  assert.equal(mesInteiro.expense, 60);
+
+  // Sem corte explícito vale a data de hoje: mês encerrado no passado é contado por inteiro.
+  const janeiro = calculatePeriodFlowSummary([mk('t-jan', 'luz', 250, 'despesa', '2026-01-10')], 1, 2026);
+  assert.equal(janeiro.expense, 250);
 });
 
 

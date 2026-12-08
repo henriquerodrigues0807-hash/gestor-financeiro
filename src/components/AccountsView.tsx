@@ -162,6 +162,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     kpis,
     totalSaldoInicial,
     parcelasMesAtualTotal,
+    parcelasMesDeductedTotal,
     parcelasFuturasTotal,
     saldoAposParcelasFuturas,
     qtdMovsMes,
@@ -177,6 +178,14 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const receitasMes = kpis.monthlyRevenue;
   const despesasMes = kpis.monthlyExpense;
   const resultadoMes = kpis.monthlyResult;
+  // Auditoria: o acumulado (saldo inicial + tudo o que aconteceu desde a data inicial) fecha exatamente
+  // com o saldo consolidado; o bloco do mês mostra só o fluxo do mês corrente (realizado até hoje).
+  const resultadoAcumulado = totalSaldoDisponivel - totalSaldoInicial;
+  const datasIniciais = activeAccs
+    .map((a) => a.initial_balance_date)
+    .filter(Boolean)
+    .sort() as string[];
+  const rotuloDataInicial = datasIniciais.length > 0 ? formatDateBR(datasIniciais[0]) : '';
 
   return (
     <div className="space-y-6">
@@ -317,13 +326,32 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
             <div className="space-y-1.5 md:border-l md:border-[#192230] md:pl-5">
               <span className="text-[11px] font-semibold text-slate-400 block">
-                Composição no Período ({qtdMovsMes} mov.)
+                Acumulado{rotuloDataInicial ? ` desde ${rotuloDataInicial}` : ''}
               </span>
               <div className="space-y-1 font-mono tabular-nums text-[11px]">
                 <div className="flex justify-between text-slate-300">
                   <span className="font-sans">Saldos Iniciais</span>
                   <span>+{formatCurrencyBRL(totalSaldoInicial)}</span>
                 </div>
+                <div className="flex justify-between text-slate-300">
+                  <span className="font-sans">Resultado acumulado</span>
+                  <span className={resultadoAcumulado >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                    {resultadoAcumulado >= 0 ? '+' : ''}
+                    {formatCurrencyBRL(resultadoAcumulado)}
+                  </span>
+                </div>
+                <div className="flex justify-between pt-1 border-t border-[#192230] font-bold">
+                  <span className="text-slate-400 font-sans">Saldo Consolidado</span>
+                  <span className={totalSaldoDisponivel >= 0 ? 'text-[#a3e635]' : 'text-rose-400'}>
+                    {formatCurrencyBRL(totalSaldoDisponivel)}
+                  </span>
+                </div>
+              </div>
+
+              <span className="text-[11px] font-semibold text-slate-400 block pt-2">
+                {mesAtualRotulo} · mês corrente ({qtdMovsMes} mov. realizados até hoje)
+              </span>
+              <div className="space-y-1 font-mono tabular-nums text-[11px]">
                 <div className="flex justify-between text-emerald-400">
                   <span className="font-sans">Receitas</span>
                   <span>+{formatCurrencyBRL(receitasMes)}</span>
@@ -333,7 +361,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   <span>-{formatCurrencyBRL(despesasMes)}</span>
                 </div>
                 <div className="flex justify-between pt-1 border-t border-[#192230] font-bold">
-                  <span className="text-slate-400 font-sans">Resultado Mês</span>
+                  <span className="text-slate-400 font-sans">Resultado do Mês</span>
                   <span className={resultadoMes >= 0 ? 'text-[#a3e635]' : 'text-rose-400'}>
                     {formatCurrencyBRL(resultadoMes)}
                   </span>
@@ -347,9 +375,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               </span>
               <div className="space-y-1 font-mono tabular-nums text-[11px]">
                 <div className="flex justify-between text-slate-300">
-                  <span className="font-sans">Parcelas no mês ({mesAtualRotulo})</span>
-                  <span className="text-amber-400">-{formatCurrencyBRL(parcelasMesAtualTotal)}</span>
+                  <span className="font-sans">Parcelas no mês (descontadas)</span>
+                  <span className="text-amber-400">-{formatCurrencyBRL(parcelasMesDeductedTotal)}</span>
                 </div>
+                {Math.abs(parcelasMesAtualTotal - parcelasMesDeductedTotal) > 0.009 && (
+                  <div className="flex justify-between text-slate-500">
+                    <span className="font-sans">Parcelas na tabela do mês</span>
+                    <span>-{formatCurrencyBRL(parcelasMesAtualTotal)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-slate-300">
                   <span className="font-sans">Parcelas futuras (&gt; {mesAtualRotulo})</span>
                   <span className="text-rose-400">-{formatCurrencyBRL(parcelasFuturasTotal)}</span>
@@ -359,7 +393,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   <span className="text-amber-300">-{formatCurrencyBRL(kpis.pendingObligationsForProjection)}</span>
                 </div>
                 <p className="text-[11px] text-slate-500 font-sans pt-1">
-                  Saldo Após Parcelas Futuras abate somente parcelamentos futuros; a Visão Geral inclui também contas avulsas.
+                  "Descontadas" é o que o saldo realmente abate (mesmo cálculo do consolidado); a linha da
+                  tabela lista as parcelas do mês sem essa deduplicação. Saldo Após Parcelas Futuras abate
+                  só parcelamentos futuros; a Visão Geral inclui também contas avulsas.
                 </p>
               </div>
             </div>
@@ -369,10 +405,16 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 Regra de Cálculo
               </span>
               <p className="text-[11px] text-slate-300 leading-relaxed">
-                O saldo é cumulativo por competência desde a data inicial:
+                O saldo é cumulativo desde a data inicial:
               </p>
               <p className="text-[11px] text-slate-400 font-mono bg-[#080C10] border border-[#192230] px-2.5 py-1.5 rounded-lg">
                 Saldo Inicial + Entradas - (Avulsas + Parcelas até {mesAtualRotulo})
+              </p>
+              <p className="text-[11px] text-slate-300 leading-relaxed pt-1">
+                O bloco do mês mostra só o fluxo realizado até hoje:
+              </p>
+              <p className="text-[11px] text-slate-400 font-mono bg-[#080C10] border border-[#192230] px-2.5 py-1.5 rounded-lg">
+                Receitas - Despesas = Resultado do mês
               </p>
             </div>
           </div>
