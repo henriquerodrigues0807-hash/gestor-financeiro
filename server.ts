@@ -63,7 +63,9 @@ const hostArgIndex = process.argv.indexOf('--host');
 const hostFromArg = hostArgIndex !== -1 && process.argv[hostArgIndex + 1] ? process.argv[hostArgIndex + 1] : '';
 const HOST = hostFromArg || '0.0.0.0';
 
-app.use(express.json());
+// Limite padrao do express e 100kb: um backup real (81 movimentacoes) ja passa
+// de 70kb e um pouco mais de dados devolve 413 e a restauracao falha em silencio.
+app.use(express.json({ limit: '10mb' }));
 
 // --- Persistencia em nuvem (Netlify Blobs) ----------------------------------
 // No Netlify o filesystem e somente leitura: o banco e o vinculo Supabase
@@ -99,6 +101,9 @@ function getBlobStore(): Promise<BlobStoreLike | null> {
       })
       .catch((err: any) => {
         console.error('Netlify Blobs indisponivel (modo local):', (err && err.message) || err);
+        // Nao cacheia a falha: tenta de novo na proxima requisicao (o contexto
+        // do Blobs so fica disponivel depois do connectLambda no handler).
+        blobStoreReady = null;
         return null;
       });
   }
