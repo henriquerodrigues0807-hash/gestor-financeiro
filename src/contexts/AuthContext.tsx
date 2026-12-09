@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 import { UserProfile } from '../types/financial';
 import { getSupabase } from '../services/supabaseClient';
 import { financialService } from '../services/financialService';
+import { deveRemoverToken } from '../utils/authSession';
 
 interface User {
   id: string;
@@ -63,25 +64,44 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      try {
-        const res = await fetch('/api/auth/me', {
-          headers: { Authorization: `Bearer ${savedToken}` },
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setUser(data.user);
-          setProfile(data.profile);
-          setToken(savedToken);
-        } else {
-          localStorage.removeItem('fin_token');
-          setToken(null);
+      // Devolve o status HTTP ou null (falha de rede), e restaura a sessão
+      // quando o servidor confirmar.
+      const consultarSessao = async (): Promise<number | null> => {
+        try {
+          const res = await fetch('/api/auth/me', {
+            headers: { Authorization: `Bearer ${savedToken}` },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            setUser(data.user);
+            setProfile(data.profile);
+            setToken(savedToken);
+            return 200;
+          }
+          return res.status;
+        } catch {
+          return null;
         }
-      } catch {
+      };
+
+      let status = await consultarSessao();
+
+      // Transitório (rede, 5xx, instância sem banco): uma nova tentativa antes
+      // de desistir. Só um 401 definitivo apaga a sessão salva.
+      if (status !== 200 && !deveRemoverToken(status)) {
+        status = await consultarSessao();
+      }
+
+      if (deveRemoverToken(status)) {
         localStorage.removeItem('fin_token');
         setToken(null);
-      } finally {
-        setIsLoading(false);
+      } else if (status !== 200) {
+        // Banco indisponível: o token continua salvo e a próxima carga da
+        // página recupera a sessão sozinha.
+        setToken(null);
       }
+
+      setIsLoading(false);
     }
 
     initAuth();

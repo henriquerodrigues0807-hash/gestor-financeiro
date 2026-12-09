@@ -18,6 +18,7 @@ import {
 } from './src/server/geminiAutonomousTools';
 import { MCP_MUTATING_TOOLS } from './src/utils/mcpMutatingTools';
 import { mergeDatabaseSnapshot, compactDatabaseSnapshot } from './src/server/databaseMerge';
+import { bancoIndisponivelNaFunction } from './src/server/authAvailability';
 import {
   calculateWalletBalancesSummary,
   calculateMonthlyKPIs,
@@ -91,6 +92,13 @@ type BlobStoreLike = {
 };
 
 let fsWritable = true;
+// Estamos dentro da function serverless do Netlify (o filesystem é somente
+// leitura e o banco vem do Netlify Blobs). Detectado uma vez no topo porque
+// authMiddleware (muito acima) precisa dele para recusar com 503 em vez de
+// 401 quando a instância não conseguiu carregar o banco.
+const isServerlessFunction = Boolean(
+  process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT
+);
 let blobStore: BlobStoreLike | null = null;
 let blobStoreReady: Promise<BlobStoreLike | null> | null = null;
 let blobHydrated = false;
@@ -1165,6 +1173,16 @@ function hashPassword(password: string): string {
 
 // Auth Middleware (Bearer Token is user ID or simulated token)
 function authMiddleware(req: express.Request, res: express.Response, next: express.NextFunction) {
+  // Instanca da function sem banco hidratado (ex.: token do Netlify Blobs
+  // expirado) fica com a so a semente local, que tem so o usuario legado.
+  // Responder 401 aqui faria o navegador apagar a sessao do usuario logado:
+  // o certo e avisar que esta indisponivel (503) e deixar a sessao intacta.
+  if (bancoIndisponivelNaFunction({ isServerless: isServerlessFunction, temBanco: Boolean(blobStore) })) {
+    return res.status(503).json({
+      error: 'Banco de dados indisponível no momento. Recarregue a página em instantes.',
+    });
+  }
+
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Não autorizado. Token de sessão ausente.' });
@@ -6957,10 +6975,8 @@ app.use('/api', (_req, res) => {
 });
 
 // Dentro da function serverless o vite (dev server) nunca deve ser montado:
-// ele so existe no PC do desenvolvedor.
-const isServerlessFunction = Boolean(
-  process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT
-);
+// ele so existe no PC do desenvolvedor. (isServerlessFunction e declarado no
+// topo do arquivo, junto com fsWritable.)
 
 async function startServer() {
   const httpServer = http.createServer(app);
