@@ -24,6 +24,8 @@ import {
 import { financialService } from '../services/financialService';
 import { FinancialAccount, Category } from '../types/financial';
 import { DeskcommSettings, DeskcommLog } from '../types/deskcomm';
+import { mcpToolGrava } from '../utils/mcpMutatingTools';
+import { ActionConfirmModal, ConfirmAction } from './ActionConfirmModal';
 
 interface DeskcommModalProps {
   isOpen: boolean;
@@ -87,6 +89,8 @@ export const DeskcommModal: React.FC<DeskcommModalProps> = ({
   const [mcpTestArgs, setMcpTestArgs] = useState('{}');
   const [mcpResult, setMcpResult] = useState<any>(null);
   const [isTestingMcp, setIsTestingMcp] = useState(false);
+  // Confirmação obrigatória antes de rodar uma ferramenta MCP que grava
+  const [confirmacao, setConfirmacao] = useState<{ acao: ConfirmAction; aoConfirmar: () => void } | null>(null);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const inboundWebhookUrl = `${origin}/api/integrations/deskcomm/webhook`;
@@ -204,7 +208,7 @@ export const DeskcommModal: React.FC<DeskcommModalProps> = ({
     }
   };
 
-  const handleTestMcp = async () => {
+  const executarTesteMcp = async () => {
     setIsTestingMcp(true);
     setMcpResult(null);
     try {
@@ -221,6 +225,24 @@ export const DeskcommModal: React.FC<DeskcommModalProps> = ({
     } finally {
       setIsTestingMcp(false);
     }
+  };
+
+  const handleTestMcp = async () => {
+    if (!mcpToolGrava(selectedMcpTool)) {
+      await executarTesteMcp();
+      return;
+    }
+    setConfirmacao({
+      acao: {
+        titulo: `Vou chamar "${selectedMcpTool}", que grava no seu banco.`,
+        detalhes: [
+          `Ferramenta: ${selectedMcpTool}`,
+          `Parâmetros: ${(() => { try { return JSON.stringify(JSON.parse(mcpTestArgs || '{}'), null, 2); } catch { return mcpTestArgs; } })()}`,
+        ],
+        aviso: 'Nada foi gravado até agora: confirme para executar ou cancele para descartar.',
+      },
+      aoConfirmar: executarTesteMcp,
+    });
   };
 
   const mcpConfigJson = JSON.stringify({
@@ -1009,6 +1031,18 @@ export const DeskcommModal: React.FC<DeskcommModalProps> = ({
           </button>
         </div>
       </div>
+
+      <ActionConfirmModal
+        isOpen={Boolean(confirmacao)}
+        acao={confirmacao?.acao ?? null}
+        loading={isTestingMcp}
+        onConfirm={() => {
+          const acao = confirmacao;
+          setConfirmacao(null);
+          if (acao) void acao.aoConfirmar();
+        }}
+        onCancel={() => setConfirmacao(null)}
+      />
     </div>
   );
 };

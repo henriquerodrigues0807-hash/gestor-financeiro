@@ -35,6 +35,8 @@ import {
 } from '../types/deskcomm';
 import { financialService } from '../services/financialService';
 import { getMcpToolDefinitions, getMcpResourceDefinitions } from '../utils/deskcommIntegration';
+import { MCP_MUTATING_TOOLS, mcpToolGrava } from '../utils/mcpMutatingTools';
+import { ActionConfirmModal, ConfirmAction } from './ActionConfirmModal';
 import {
   WEEKDAY_LABELS_PT,
   formatScheduleCadence,
@@ -54,19 +56,9 @@ interface McpViewProps {
 type McpSubTab = 'tools' | 'resources' | 'schedules' | 'clients' | 'logs';
 type ClientSnippetFormat = 'cursor' | 'claude' | 'curl';
 
-const MUTATING_TOOLS = new Set([
-  'create_account',
-  'create_category',
-  'create_transaction',
-  'transfer_between_accounts',
-  'create_installment_purchase',
-  'delete_transaction',
-  'create_payable',
-  'pay_payable',
-  'create_budget',
-  'create_goal',
-  'contribute_goal',
-]);
+// Ferramentas MCP que gravam: agora vem de src/utils/mcpMutatingTools.ts, o
+// mesmo conjunto que o servidor usa. Nenhuma delas roda sem confirmação na tela.
+const MUTATING_TOOLS = MCP_MUTATING_TOOLS;
 
 function buildDefaultArgsForTool(
   tool: McpToolDefinition | undefined,
@@ -270,6 +262,8 @@ export const McpView: React.FC<McpViewProps> = ({
   const [isLoadingSchedules, setIsLoadingSchedules] = useState(false);
   const [isSavingSchedule, setIsSavingSchedule] = useState(false);
   const [runningScheduleId, setRunningScheduleId] = useState<string | null>(null);
+  // Confirmação obrigatória antes de qualquer ferramenta MCP que grava
+  const [confirmacao, setConfirmacao] = useState<{ acao: ConfirmAction; aoConfirmar: () => void } | null>(null);
   const [confirmDeleteScheduleId, setConfirmDeleteScheduleId] = useState<string | null>(null);
   const [expandedScheduleId, setExpandedScheduleId] = useState<string | null>(null);
 
@@ -556,25 +550,8 @@ export const McpView: React.FC<McpViewProps> = ({
     setInputMode(nextMode);
   };
 
-  const handleExecuteTool = async () => {
+  const executarFerramentaMcp = async (argsToSend: Record<string, any>) => {
     if (!selectedTool) return;
-    let argsToSend: Record<string, any> = {};
-
-    if (inputMode === 'json') {
-      try {
-        argsToSend = JSON.parse(toolJsonArgs || '{}');
-      } catch {
-        showToast('JSON de argumentos inválido. Verifique a sintaxe.', 'error');
-        return;
-      }
-    } else {
-      argsToSend = { ...toolFormArgs };
-      for (const [key, val] of Object.entries(argsToSend)) {
-        if (val === '' || val === undefined) {
-          delete argsToSend[key];
-        }
-      }
-    }
 
     const rpcPayload = {
       jsonrpc: '2.0' as const,
@@ -611,6 +588,45 @@ export const McpView: React.FC<McpViewProps> = ({
     } finally {
       setIsExecutingTool(false);
     }
+  };
+
+  const handleExecuteTool = async () => {
+    if (!selectedTool) return;
+    let argsToSend: Record<string, any> = {};
+
+    if (inputMode === 'json') {
+      try {
+        argsToSend = JSON.parse(toolJsonArgs || '{}');
+      } catch {
+        showToast('JSON de argumentos inválido. Verifique a sintaxe.', 'error');
+        return;
+      }
+    } else {
+      argsToSend = { ...toolFormArgs };
+      for (const [key, val] of Object.entries(argsToSend)) {
+        if (val === '' || val === undefined) {
+          delete argsToSend[key];
+        }
+      }
+    }
+
+    // Ferramenta que grava: nada roda antes do dono ver o que será gravado.
+    if (mcpToolGrava(selectedTool.name)) {
+      setConfirmacao({
+        acao: {
+          titulo: `Vou executar a ferramenta "${selectedTool.name}" que grava no seu banco.`,
+          detalhes: [
+            `Ferramenta: ${selectedTool.name}`,
+            `Argumentos: ${JSON.stringify(argsToSend, null, 2) || '{}'}`,
+          ],
+          aviso: 'Nada foi gravado até agora: confirme para executar ou cancele para descartar.',
+        },
+        aoConfirmar: () => executarFerramentaMcp(argsToSend),
+      });
+      return;
+    }
+
+    await executarFerramentaMcp(argsToSend);
   };
 
   const handleReadResource = async (uri: string) => {
@@ -699,23 +715,7 @@ export const McpView: React.FC<McpViewProps> = ({
     setSubTab('schedules');
   };
 
-  const handleCreateSchedule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    let parsedArgs: Record<string, any> = {};
-    if (schedTargetKind === 'tool') {
-      try {
-        const obj = JSON.parse(schedToolArgsJson || '{}');
-        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-          showToast('Argumentos da ferramenta devem ser um objeto JSON válido.', 'error');
-          return;
-        }
-        parsedArgs = obj;
-      } catch {
-        showToast('JSON de argumentos inválido. Verifique a sintaxe antes de salvar.', 'error');
-        return;
-      }
-    }
-
+  const salvarAgendaMcp = async (parsedArgs: Record<string, any>) => {
     setIsSavingSchedule(true);
     try {
       const created = await financialService.createMcpSchedule({
@@ -741,7 +741,50 @@ export const McpView: React.FC<McpViewProps> = ({
     }
   };
 
-  const handleRunScheduleNow = async (sched: McpSchedule) => {
+  const handleCreateSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    let parsedArgs: Record<string, any> = {};
+    if (schedTargetKind === 'tool') {
+      try {
+        const obj = JSON.parse(schedToolArgsJson || '{}');
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+          showToast('Argumentos da ferramenta devem ser um objeto JSON válido.', 'error');
+          return;
+        }
+        parsedArgs = obj;
+      } catch {
+        showToast('JSON de argumentos inválido. Verifique a sintaxe antes de salvar.', 'error');
+        return;
+      }
+    }
+
+    // Ferramenta que grava: o dono confirma, porque esse agendamento vai
+    // gravar sozinho na hora marcada, sem pedir nada de novo.
+    if (schedTargetKind === 'tool' && mcpToolGrava(schedToolName)) {
+      const cadencia =
+        schedFrequency === 'daily' ? 'todo dia'
+        : schedFrequency === 'weekly' ? 'toda semana'
+        : schedFrequency === 'monthly' ? 'todo mês'
+        : 'uma única vez';
+      setConfirmacao({
+        acao: {
+          titulo: `Este agendamento vai gravar no seu banco sozinho, ${cadencia}.`,
+          detalhes: [
+            `Nome: ${schedName.trim() || '(sem nome)'}`,
+            `Ferramenta: ${schedToolName}`,
+            `Argumentos: ${JSON.stringify(parsedArgs, null, 2)}`,
+          ],
+          aviso: 'Confirme para criar o agendamento com escrita. Ele vai rodar sozinho na hora marcada.',
+        },
+        aoConfirmar: () => salvarAgendaMcp(parsedArgs),
+      });
+      return;
+    }
+
+    await salvarAgendaMcp(parsedArgs);
+  };
+
+  const executarAgendaMcp = async (sched: McpSchedule) => {
     setRunningScheduleId(sched.id);
     try {
       const result = await financialService.runMcpScheduleNow(sched.id);
@@ -761,6 +804,25 @@ export const McpView: React.FC<McpViewProps> = ({
     } finally {
       setRunningScheduleId(null);
     }
+  };
+
+  const handleRunScheduleNow = async (sched: McpSchedule) => {
+    // Agendamento que grava: mesma confirmação antes de rodar.
+    if (sched.target_kind === 'tool' && mcpToolGrava(sched.tool_name)) {
+      setConfirmacao({
+        acao: {
+          titulo: `Vou executar agora o agendamento "${sched.name}", que grava no seu banco.`,
+          detalhes: [
+            `Ferramenta: ${sched.tool_name}`,
+            `Argumentos: ${JSON.stringify(sched.tool_args || {}, null, 2)}`,
+          ],
+          aviso: 'Nada foi gravado até agora: confirme para executar ou cancele para descartar.',
+        },
+        aoConfirmar: () => executarAgendaMcp(sched),
+      });
+      return;
+    }
+    await executarAgendaMcp(sched);
   };
 
   const handleToggleScheduleActive = async (sched: McpSchedule) => {
@@ -2164,6 +2226,18 @@ export const McpView: React.FC<McpViewProps> = ({
           )}
         </section>
       )}
+
+      <ActionConfirmModal
+        isOpen={Boolean(confirmacao)}
+        acao={confirmacao?.acao ?? null}
+        loading={isExecutingTool || isSavingSchedule || Boolean(runningScheduleId)}
+        onConfirm={() => {
+          const acao = confirmacao;
+          setConfirmacao(null);
+          if (acao) void acao.aoConfirmar();
+        }}
+        onCancel={() => setConfirmacao(null)}
+      />
     </div>
   );
 };

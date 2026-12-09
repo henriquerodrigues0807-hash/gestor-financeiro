@@ -16,6 +16,7 @@ import {
   executeConfirmedActions,
   dynamicActionArgsParaTool,
 } from './src/server/geminiAutonomousTools';
+import { MCP_MUTATING_TOOLS } from './src/utils/mcpMutatingTools';
 import { mergeDatabaseSnapshot, compactDatabaseSnapshot } from './src/server/databaseMerge';
 import {
   calculateWalletBalancesSummary,
@@ -5937,19 +5938,9 @@ app.post('/api/integrations/deskcomm/webhook', async (req, res) => {
 });
 
 // 8. MCP (MODEL CONTEXT PROTOCOL) CONTEXT, SCHEDULER & JSON-RPC 2.0 ENDPOINT (/api/mcp)
-const MUTATING_MCP_TOOL_NAMES = new Set([
-  'create_account',
-  'create_category',
-  'create_transaction',
-  'transfer_between_accounts',
-  'create_installment_purchase',
-  'delete_transaction',
-  'create_payable',
-  'pay_payable',
-  'create_budget',
-  'create_goal',
-  'contribute_goal',
-]);
+// Lista unica em src/utils/mcpMutatingTools.ts: as ferramentas que gravam
+// chegam aqui pela mesma definição que a interface usa para exigir confirmação.
+const MUTATING_MCP_TOOL_NAMES = MCP_MUTATING_TOOLS;
 
 function buildMcpExecutionContext(userId: string) {
   const matchingSetting = (db.deskcomm_settings || []).find(s => s.user_id === userId);
