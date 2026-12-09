@@ -16,6 +16,7 @@ import {
   executeConfirmedActions,
   dynamicActionArgsParaTool,
 } from './src/server/geminiAutonomousTools';
+import { mergeDatabaseSnapshot, compactDatabaseSnapshot } from './src/server/databaseMerge';
 import {
   calculateWalletBalancesSummary,
   calculateMonthlyKPIs,
@@ -101,41 +102,17 @@ let supabaseLinkCache: Record<string, string> | null = null;
 // na mesma instancia do Netlify ou em instancias distintas).
 const INSTANCE_ID = crypto.randomBytes(4).toString('hex');
 
-// Une a copia remota (gravada por outra instancia) com a local (que tem a
-// mutacao desta requisicao): itens com id sao unidos por id vencendo a local;
-// itens so no remoto sao mantidos. Evita que a segunda gravacao apague a
-// primeira quando o compare-and-swap detecta conflito.
-function mergeDatabaseSnapshot(remote: any, local: any): any {
-  if (!remote || typeof remote !== 'object' || !Array.isArray(remote.users)) return local;
-  if (!local || typeof local !== 'object' || !Array.isArray(local.users)) return remote;
-  const merged: any = { ...remote, ...local };
-  for (const key of Object.keys(local)) {
-    const l = local[key];
-    const r = remote[key];
-    if (!Array.isArray(l) || !Array.isArray(r)) continue;
-    const byId = new Map<string, any>();
-    const semId: any[] = [];
-    for (const item of r) {
-      if (item && item.id != null) byId.set(String(item.id), item);
-      else semId.push(item);
-    }
-    for (const item of l) {
-      if (item && item.id != null) byId.set(String(item.id), item); // local vence
-      else semId.push(item);
-    }
-    merged[key] = [...byId.values(), ...semId];
-  }
-  for (const key of Object.keys(remote)) {
-    if (!(key in local)) merged[key] = remote[key];
-  }
-  return merged;
-}
+// A uniao de snapshots com compare-and-swap esta em src/server/databaseMerge.ts
+// (modular para ter teste: duplicava as configuracoes sem `id` a cada conflito).
 
-function queueBlobWrite(key: string, value: unknown): void {
+function queueBlobWrite(key: string, value: unknown, payloadPronto?: string): void {
   if (!blobStore) return;
   // Snapshot sincrono: serializa ja (antes do event loop prosseguir) para nao
   // serializar um objeto que uma revalidacao possa trocar no meio do caminho.
-  const payload = JSON.stringify(value);
+  // Na gravacao do banco o JSON ja pronto vem do saveDatabase: sem isso a
+  // string de 130 MB era gerada duas vezes dentro da function (estouro de
+  // memoria nos PUT/DELETE).
+  const payload = payloadPronto !== undefined ? payloadPronto : JSON.stringify(value);
   const write = async () => {
     const store = blobStore!;
     if (key !== 'db') {
@@ -188,6 +165,28 @@ function getBlobStore(): Promise<BlobStoreLike | null> {
   return blobStoreReady;
 }
 
+// Compacta as colecoes de configuracao que o conflito de gravacao multiplicava
+// (wa_settings, deskcomm_settings: itens sem `id`, um por usuario). Duplicata
+// de configuracao nao significa nada e eram elas que incharam o blob `db`
+// (130 MB) e estouravam o limite de memoria da function nos PUT/DELETE.
+// Nenhum registro financeiro e tocado: transacoes, contas a pagar e parcelas
+// tem `id` e continuam todos.
+function compactaConfigDuplicada(origem: string) {
+  try {
+    const { removidos, colecoes } = compactDatabaseSnapshot(db);
+    const contagens = [
+      'users', 'transactions', 'payable_items', 'parcelas', 'compras_parceladas',
+      'wa_settings', 'deskcomm_settings', 'wa_messages', 'deskcomm_logs',
+    ].map(k => `${k}=${Array.isArray((db as any)[k]) ? (db as any)[k].length : 0}`).join(' ');
+    console.log(`[db] ${origem}: ${removidos} configuracoes duplicadas removidas ${JSON.stringify(colecoes)} | ${contagens}`);
+    if (removidos > 0) {
+      saveDatabase(db, { touchMutation: false });
+    }
+  } catch (err: any) {
+    console.error('[db] compactacao de configuracoes falhou:', (err && err.message) || err);
+  }
+}
+
 // Hidrata o banco do Blobs, revalida a cada requisicao (HEAD leve por etag) e
 // segura a resposta ate a gravacao pendente terminar (o runtime do Netlify
 // congelaria a funcao antes). Sem a revalidacao, uma instancia viva ficava com
@@ -201,6 +200,7 @@ app.use(async (_req, _res, next) => {
         if (remote && remote.data && Array.isArray(remote.data.users)) {
           db = remote.data;
           dbEtag = remote.etag || null;
+          compactaConfigDuplicada('hidratada');
           runCollectionInit();
           repairLegacyInstallments(db);
           console.log('Banco carregado do Netlify Blobs.');
@@ -220,6 +220,7 @@ app.use(async (_req, _res, next) => {
           if (fresh && Array.isArray(fresh.users)) {
             db = fresh;
             dbEtag = head.etag;
+            compactaConfigDuplicada('revalidada');
             runCollectionInit();
             repairLegacyInstallments(db);
             console.log('Banco atualizado do Netlify Blobs (etag mudou).');
@@ -733,7 +734,10 @@ function saveDatabase(
   if (options?.touchMutation !== false) {
     touchUserMutation(options?.userId);
   }
-  const data = JSON.stringify(db, null, 2);
+  // JSON compacto (sem recuo): com indentacao a string do banco ficava bem
+  // maior e ainda era gerada uma segunda vez dentro do queueBlobWrite, o que
+  // estourava o limite de memoria da function em toda gravacao.
+  const data = JSON.stringify(db);
   if (fsWritable) {
     const tempFile = `${DB_FILE}.tmp.${Date.now()}.${Math.random().toString(36).substring(7)}`;
     try {
@@ -756,7 +760,7 @@ function saveDatabase(
       console.error('Failed to write backup DB file:', backupErr);
     }
   }
-  queueBlobWrite('db', db);
+  queueBlobWrite('db', db, data);
 }
 
 let db = loadDatabase();
@@ -6949,13 +6953,31 @@ app.get('/api/mcp', handleMcpRoute);
 // MOUNT VITE IN DEV / STATIC IN PROD
 // ============================================================================
 
+// Rota /api/* desconhecida responde 404 em JSON e para aqui. Sem isto a
+// requisicao caia no middleware do SPA: na function do Netlify isso significava
+// importar 'vite' (devDependency, que nao vai no bundle) e responder 500
+// ERR_MODULE_NOT_FOUND para qualquer caminho inventado - foi o 500 do
+// GET /api/financial/summary.
+app.use('/api', (_req, res) => {
+  res.status(404).json({
+    error: 'Rota da API não encontrada.',
+    rota: `${_req.method} ${_req.originalUrl}`,
+  });
+});
+
+// Dentro da function serverless o vite (dev server) nunca deve ser montado:
+// ele so existe no PC do desenvolvedor.
+const isServerlessFunction = Boolean(
+  process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT
+);
+
 async function startServer() {
   const httpServer = http.createServer(app);
   httpServer.on('error', (err) => {
     console.error('HTTP server error:', err);
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !isServerlessFunction) {
     const viteInitPromise = (async () => {
       const viteSpecifier = 'vite';
       const { createServer: createViteServer } = await import(viteSpecifier);
@@ -6997,6 +7019,13 @@ async function startServer() {
       } catch (err) {
         return next(err);
       }
+    });
+  } else if (isServerlessFunction) {
+    // Na function serverless o Netlify serve o site como arquivo estatico;
+    // aqui so existem as rotas /api/*. Qualquer outro caminho responde 404 sem
+    // tentar ler um dist que nao esta no bundle da function.
+    app.use((_req, res) => {
+      res.status(404).json({ error: 'Rota não encontrada.' });
     });
   } else {
     const distPath = path.join(__dirname, 'dist');
