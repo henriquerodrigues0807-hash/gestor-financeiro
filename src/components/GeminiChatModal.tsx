@@ -33,12 +33,23 @@ interface ActionExecuted {
   details?: any;
 }
 
+// Proposta de ação que só é gravada depois que o usuário confirma na tela
+interface PendingAction {
+  id: string;
+  name: string;
+  args: any;
+  title: string;
+  description: string;
+}
+
 interface Message {
   id: string;
   role: 'user' | 'model';
   content: string;
   timestamp: string;
   actionsExecuted?: ActionExecuted[];
+  pendingActions?: PendingAction[];
+  cancelled?: boolean;
 }
 
 interface GeminiChatModalProps {
@@ -104,9 +115,10 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
   const buildGreetingContent = () =>
-    `Olá! Sou seu **Consultor Financeiro Gemini IA** com **Autonomia Total (100%)** sobre o sistema.\n\nEstou conectado em tempo real aos seus dados de **${MONTH_NAMES[selectedMonth - 1]} de ${selectedYear}**:\n\n• **Saldo Total Consolidado:** ${formatCurrencyBRL(kpis.currentTotalBalance)}\n• **Receitas no Mês:** ${formatCurrencyBRL(kpis.monthlyRevenue)}\n• **Despesas no Mês:** ${formatCurrencyBRL(kpis.monthlyExpense)}\n• **Resultado Atual:** ${kpis.monthlyResult >= 0 ? '🟢 Superávit de ' : '🔴 Déficit de '}${formatCurrencyBRL(Math.abs(kpis.monthlyResult))}\n\n🛡️ **Dados 100% Reais:** Trabalho exclusivamente com seus dados reais, sem inventar valores ou criar lançamentos fictícios. Se faltar algum detalhe importante para uma tarefa, farei a pergunta necessária antes de executar!`;
+    `Olá! Sou seu **Consultor Financeiro Gemini IA** com **confirmação obrigatória**: eu proponho, e nada é gravado sem você aprovar.\n\nEstou conectado em tempo real aos seus dados de **${MONTH_NAMES[selectedMonth - 1]} de ${selectedYear}**:\n\n• **Saldo Total Consolidado:** ${formatCurrencyBRL(kpis.currentTotalBalance)}\n• **Receitas no Mês:** ${formatCurrencyBRL(kpis.monthlyRevenue)}\n• **Despesas no Mês:** ${formatCurrencyBRL(kpis.monthlyExpense)}\n• **Resultado Atual:** ${kpis.monthlyResult >= 0 ? '🟢 Superávit de ' : '🔴 Déficit de '}${formatCurrencyBRL(Math.abs(kpis.monthlyResult))}\n\n🛡️ **Dados 100% Reais:** Trabalho exclusivamente com seus dados reais, sem inventar valores ou criar lançamentos fictícios. Quando você pedir um lançamento, mostro o que será gravado e **só gravo depois que você confirmar**.`;
 
   const [messages, setMessages] = useState<Message[]>(() => [
     {
@@ -190,6 +202,7 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
         content: res.reply || 'Recebi sua mensagem.',
         timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
         actionsExecuted: res.actionsExecuted && res.actionsExecuted.length > 0 ? res.actionsExecuted : undefined,
+        pendingActions: res.pendingActions && res.pendingActions.length > 0 ? res.pendingActions : undefined,
       };
 
       setMessages(prev => [...prev, botMessage]);
@@ -219,6 +232,66 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
       e.preventDefault();
       handleSendMessage();
     }
+  };
+
+  // Confirmação explícita: é o único caminho que grava no banco
+  const handleConfirmActions = async (msg: Message) => {
+    if (!msg.pendingActions || msg.pendingActions.length === 0 || isLoading) return;
+
+    setConfirmingId(msg.id);
+    setIsLoading(true);
+    try {
+      const payloadMessages = messages
+        .filter(m => m.id !== 'welcome' || m.role === 'user')
+        .map(m => ({ role: m.role, content: m.content }));
+
+      const res = await financialService.sendGeminiChatMessage({
+        messages: payloadMessages.length > 0 ? payloadMessages : [{ role: 'user', content: 'Confirmar ação' }],
+        model,
+        period: { month: selectedMonth, year: selectedYear },
+        confirmed: true,
+        pendingActions: msg.pendingActions,
+      });
+
+      setMessages(prev =>
+        prev.map(m =>
+          m.id === msg.id
+            ? {
+                ...m,
+                content: res.reply || m.content,
+                pendingActions: undefined,
+                cancelled: false,
+                actionsExecuted:
+                  res.actionsExecuted && res.actionsExecuted.length > 0 ? res.actionsExecuted : undefined,
+                timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+              }
+            : m
+        )
+      );
+
+      if (res.actionsExecuted && res.actionsExecuted.length > 0 && onDataModified) {
+        onDataModified();
+      }
+    } catch (err: any) {
+      console.error('Erro ao confirmar ação do Gemini:', err);
+      const errorMessage: Message = {
+        id: crypto.randomUUID(),
+        role: 'model',
+        content: `⚠️ Não foi possível gravar (${err.message || 'Erro de conexão'}). **Nada foi alterado** — você pode tentar confirmar de novo.`,
+        timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+      };
+      setMessages(prev => [...prev, errorMessage]);
+    } finally {
+      setIsLoading(false);
+      setConfirmingId(null);
+    }
+  };
+
+  // Cancelar descarta a proposta sem tocar em nenhum dado
+  const handleCancelActions = (msg: Message) => {
+    setMessages(prev =>
+      prev.map(m => (m.id === msg.id ? { ...m, pendingActions: undefined, cancelled: true } : m))
+    );
   };
 
   const handleCopy = (text: string, id: string) => {
@@ -316,15 +389,15 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="text-sm sm:text-base font-bold text-white tracking-tight">
-                  Agente Autônomo Gemini IA
+                  Consultor Financeiro Gemini IA
                 </h3>
-                <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-[#a3e635] text-[#090D12] shadow-sm">
+                <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-400 text-[#090D12] shadow-sm">
                   <ShieldCheck className="w-3 h-3 stroke-[3]" />
-                  100% Autonomia (Ação Direta)
+                  Confirmação Obrigatória
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">
-                Pode ler dados e executar qualquer lançamento, pagamento, transferência ou orçamento
+                Lê seus dados e propõe lançamentos, pagamentos e transferências — nada é gravado sem a sua confirmação
               </p>
             </div>
           </div>
@@ -445,6 +518,52 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
                     </div>
                   )}
 
+                  {/* Proposta de ação: aguarda confirmação explícita do usuário */}
+                  {isBot && msg.pendingActions && msg.pendingActions.length > 0 && (
+                    <div className="mb-3 p-3 rounded-xl bg-[#1E1B12] border border-amber-400/40 space-y-2 shadow-sm">
+                      <div className="flex items-center gap-1.5 text-amber-300 text-xs font-bold">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        Aguardando sua confirmação — nada foi gravado
+                      </div>
+                      {msg.pendingActions.map((pa, paIdx) => (
+                        <div
+                          key={pa.id || paIdx}
+                          className="text-[11px] text-slate-300 bg-[#141C26] border border-[#222E40] rounded-lg p-2.5"
+                        >
+                          <span className="font-bold text-white">{pa.title}</span>
+                          <p className="mt-0.5 leading-relaxed">{pa.description}</p>
+                        </div>
+                      ))}
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleConfirmActions(msg)}
+                          disabled={isLoading}
+                          className="px-3 py-1.5 rounded-lg bg-[#a3e635] hover:bg-[#90cf2c] text-[#090D12] font-bold text-xs flex items-center gap-1.5 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 stroke-[2.5]" />
+                          {confirmingId === msg.id ? 'Gravando...' : 'Confirmar e gravar'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCancelActions(msg)}
+                          disabled={isLoading}
+                          className="px-3 py-1.5 rounded-lg bg-[#141C26] hover:bg-[#1A2533] border border-[#222E40] text-slate-300 hover:text-white font-medium text-xs transition-all disabled:opacity-40"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Proposta cancelada pelo usuário */}
+                  {isBot && msg.cancelled && (
+                    <div className="mb-2 text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <X className="w-3 h-3" />
+                      Ação cancelada — nada foi gravado.
+                    </div>
+                  )}
+
                   {isBot ? (
                     renderFormattedMessage(msg.content)
                   ) : (
@@ -495,7 +614,7 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
                   <div className="w-2 h-2 rounded-full bg-[#a3e635] animate-bounce" />
                 </div>
                 <span className="text-xs text-slate-400 font-medium">
-                  Processando solicitação e executando ações com autonomia total...
+                  Processando sua solicitação...
                 </span>
               </div>
             </div>
@@ -535,7 +654,7 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Dê qualquer ordem: 'Lance despesa de...', 'Pague a conta de...', 'Defina orçamento de...', 'Transfira R$...' "
+              placeholder="Peça: 'Lance despesa de...', 'Pague a conta de...', 'Defina orçamento de...' — eu proponho e você confirma antes de gravar"
               disabled={isLoading}
               className="flex-1 bg-transparent border-0 text-xs sm:text-sm text-slate-100 placeholder-slate-500 resize-none focus:outline-none max-h-32 min-h-[36px] py-1.5 px-1 leading-normal"
             />
@@ -546,7 +665,7 @@ export const GeminiChatModal: React.FC<GeminiChatModalProps> = ({
               className="px-3.5 py-2 rounded-lg bg-[#a3e635] hover:bg-[#90cf2c] text-[#090D12] font-bold text-xs flex items-center gap-1.5 transition-all disabled:opacity-40 disabled:cursor-not-allowed hover:scale-[1.02] active:scale-[0.98] shadow-md shadow-[#a3e635]/15"
             >
               <Send className="w-3.5 h-3.5 stroke-[2.5]" />
-              <span className="hidden sm:inline">Executar</span>
+              <span className="hidden sm:inline">Enviar</span>
             </button>
           </div>
           <div className="flex items-center justify-between text-[10px] text-slate-500 mt-2 px-1">

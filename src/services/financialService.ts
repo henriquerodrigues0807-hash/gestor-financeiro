@@ -602,6 +602,14 @@ class FinancialService {
     messages: Array<{ role: 'user' | 'model'; content: string }>;
     model?: string;
     period?: { month: number; year: number };
+    confirmed?: boolean;
+    pendingActions?: Array<{
+      id?: string;
+      name: string;
+      args: any;
+      title?: string;
+      description?: string;
+    }>;
   }): Promise<{
     success: boolean;
     reply: string;
@@ -612,6 +620,14 @@ class FinancialService {
       description: string;
       details?: any;
     }>;
+    pendingActions?: Array<{
+      id: string;
+      name: string;
+      args: any;
+      title: string;
+      description: string;
+    }>;
+    errors?: string[];
   }> {
     return this.fetchApi<{
       success: boolean;
@@ -623,6 +639,14 @@ class FinancialService {
         description: string;
         details?: any;
       }>;
+      pendingActions?: Array<{
+        id: string;
+        name: string;
+        args: any;
+        title: string;
+        description: string;
+      }>;
+      errors?: string[];
     }>('/api/gemini/chat', {
       method: 'POST',
       body: JSON.stringify(params),

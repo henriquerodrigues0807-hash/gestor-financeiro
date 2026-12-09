@@ -1110,3 +1110,203 @@ export function dispatchAutonomousTool(
       throw new Error(`Ação desconhecida: ${toolName}`);
   }
 }
+
+// -----------------------------------------------------------------------------
+// CONFIRMAÇÃO OBRIGATÓRIA DO USUÁRIO (nenhuma gravação sem aprovação na tela)
+// -----------------------------------------------------------------------------
+
+export interface GeminiPendingAction {
+  id: string;
+  name: string;
+  args: Record<string, any>;
+  title: string;
+  description: string;
+}
+
+const TOOL_TITLES: Record<string, string> = {
+  criar_transacao: 'Lançar movimentação',
+  editar_transacao: 'Editar movimentação',
+  excluir_transacao: 'Excluir movimentação',
+  criar_conta_pagar: 'Criar conta a pagar',
+  liquidar_conta_pagar: 'Pagar conta a pagar',
+  cancelar_ou_excluir_conta_pagar: 'Cancelar conta a pagar',
+  criar_conta_bancaria: 'Criar conta/carteira',
+  criar_categoria: 'Criar categoria',
+  definir_orcamento_categoria: 'Definir orçamento',
+  criar_meta_financeira: 'Criar meta financeira',
+  aportar_ou_resgatar_meta: 'Aportar/resgatar meta',
+  quitar_divida_parcelada: 'Quitar dívida parcelada',
+};
+
+const ARG_LABELS: Record<string, string> = {
+  descricao: 'Descrição',
+  description: 'Descrição',
+  valor: 'Valor',
+  amount: 'Valor',
+  tipo: 'Tipo',
+  type: 'Tipo',
+  conta: 'Conta',
+  conta_destino: 'Conta destino',
+  conta_pagamento: 'Conta de pagamento',
+  categoria: 'Categoria',
+  category_id: 'Categoria',
+  account_id: 'Conta',
+  data: 'Data',
+  transaction_date: 'Data',
+  due_date: 'Vencimento',
+  status: 'Status',
+  metodo_pagamento: 'Pagamento',
+  payment_method: 'Pagamento',
+  total_parcelas: 'Parcelas',
+  qtd_parcelas: 'Parcelas',
+  observacoes: 'Observações',
+  notes: 'Observações',
+  favorecido: 'Favorecido',
+  id_ou_descricao: 'Movimentação',
+  valor_ou_descricao: 'Compra',
+  payable_id: 'Conta a pagar',
+  nova_descricao: 'Nova descrição',
+  novo_valor: 'Novo valor',
+  nova_categoria: 'Nova categoria',
+  nova_conta: 'Nova conta',
+  nova_data: 'Nova data',
+  novo_status: 'Novo status',
+  categoria_ou_nome: 'Categoria',
+  limite: 'Limite',
+  budget_amount: 'Limite',
+  alert_threshold_percentage: 'Alerta em (%)',
+  title: 'Título',
+  target_amount: 'Alvo',
+  current_amount: 'Atual',
+  tipo_operacao: 'Operação',
+};
+
+const MONEY_ARG = /valor|amount|limite|budget|saldo|alvo|target|current/i;
+
+export interface PendingActionContext {
+  accounts?: any[];
+  categories?: any[];
+  payables?: any[];
+}
+
+// Troca ids por nomes legiveis na descricao da proposta (conta, categoria, conta a pagar)
+function resolverValorLegivel(key: string, value: string, contexto?: PendingActionContext): string {
+  if (!contexto) return value;
+  if (['account_id', 'conta', 'conta_destino', 'conta_pagamento'].includes(key)) {
+    const acc = (contexto.accounts || []).find(a => a && a.id === value);
+    if (acc) return acc.name;
+  }
+  if (['category_id', 'categoria', 'categoria_ou_nome'].includes(key)) {
+    const cat = (contexto.categories || []).find(c => c && c.id === value);
+    if (cat) return cat.name;
+  }
+  if (['payable_id', 'id_ou_descricao'].includes(key)) {
+    const pay = (contexto.payables || []).find(p => p && p.id === value);
+    if (pay) return pay.description;
+  }
+  return value;
+}
+
+function formatArgValue(key: string, value: any, contexto?: PendingActionContext): string {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value === 'boolean') return value ? 'Sim' : 'Não';
+  if (typeof value === 'number' && MONEY_ARG.test(key)) return formatCurrencyBRL(value);
+  if (typeof value === 'string') return resolverValorLegivel(key, value, contexto);
+  return String(value);
+}
+
+/**
+ * Monta a proposta de ação que será exibida ao usuário para confirmação.
+ * Não grava nada: apenas valida a ferramenta e descreve o que seria gravado.
+ */
+export function buildPendingAction(
+  toolName: any,
+  args: any,
+  contexto?: PendingActionContext
+): GeminiPendingAction {
+  const known = AUTONOMOUS_TOOLS.some(t => t.name === toolName);
+  if (!known) {
+    throw new Error(`Ação desconhecida: ${String(toolName)}`);
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error('Parâmetros da ação inválidos.');
+  }
+
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    const text = formatArgValue(key, value, contexto);
+    if (!text) continue;
+    parts.push(`${ARG_LABELS[key] || key}: ${text}`);
+  }
+
+  return {
+    id: crypto.randomUUID(),
+    name: toolName,
+    args,
+    title: TOOL_TITLES[toolName] || toolName,
+    description: parts.length ? parts.join(' · ') : 'Sem detalhes informados',
+  };
+}
+
+/** Texto da proposta: deixa claro que nada foi gravado até a confirmação. */
+export function formatConfirmationRequest(actions: GeminiPendingAction[]): string {
+  const list = actions.map(a => `• **${a.title}** — ${a.description}`).join('\n');
+  return `⚠️ **Confirmação necessária — nada foi gravado.**\n\n${list}\n\nClique em **Confirmar** para gravar ou em **Cancelar** para descartar. Enquanto você não confirmar, nenhum dado é alterado.`;
+}
+
+/**
+ * O motor dinâmico (src/utils/dynamicFinancialAi) devolve os params no formato
+ * do banco (amount/description/...), enquanto o executor espera os nomes das
+ * declarações de ferramenta (valor/descricao/...). Sem este ajuste a confirmação
+ * falhava com "o valor deve ser maior que zero" / "nenhuma conta a pagar".
+ */
+export function dynamicActionArgsParaTool(actionType: string, params: any): any {
+  if (actionType === 'pay_payable') {
+    return {
+      id_ou_descricao: params.payable_id,
+      conta_pagamento: params.account_id,
+      data_pagamento: params.transaction_date || params.data,
+      metodo_pagamento: params.payment_method,
+    };
+  }
+  return {
+    descricao: params.description,
+    valor: params.amount,
+    tipo: params.type,
+    conta: params.account_id,
+    categoria: params.category_id,
+    data: params.transaction_date,
+    metodo_pagamento: params.payment_method,
+    status: params.status,
+    observacoes: params.notes,
+  };
+}
+
+/**
+ * Executa as ações já confirmadas pelo usuário. É o único caminho que grava.
+ * Uma falha em uma ação não impede as demais: o erro volta em `errors`.
+ */
+export function executeConfirmedActions(
+  actions: GeminiPendingAction[],
+  db: any,
+  userId: string,
+  currentPeriod: { month: number; year: number },
+  saveDatabase: (db: any) => void
+): {
+  executed: Array<{ name: string; args: any; action: ActionExecuted }>;
+  errors: string[];
+} {
+  const executed: Array<{ name: string; args: any; action: ActionExecuted }> = [];
+  const errors: string[] = [];
+
+  for (const action of actions) {
+    try {
+      const outcome = dispatchAutonomousTool(action.name, action.args, db, userId, currentPeriod, saveDatabase);
+      executed.push({ name: action.name, args: action.args, action: outcome.action });
+    } catch (err: any) {
+      errors.push(`${action.title}: ${err.message || 'falha ao gravar'}`);
+    }
+  }
+
+  return { executed, errors };
+}

@@ -7,7 +7,15 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
-import { AUTONOMOUS_TOOLS, dispatchAutonomousTool, ActionExecuted } from './src/server/geminiAutonomousTools';
+import {
+  AUTONOMOUS_TOOLS,
+  ActionExecuted,
+  GeminiPendingAction,
+  buildPendingAction,
+  formatConfirmationRequest,
+  executeConfirmedActions,
+  dynamicActionArgsParaTool,
+} from './src/server/geminiAutonomousTools';
 import {
   calculateWalletBalancesSummary,
   calculateMonthlyKPIs,
@@ -5053,7 +5061,7 @@ app.post('/api/wa/instance/config', authMiddleware, (req, res) => {
 app.post('/api/gemini/chat', authMiddleware, async (req, res) => {
   const userId = (req as any).user.id;
   const user = (req as any).user;
-  const { messages, model, period } = req.body;
+  const { messages, model, period, confirmed, pendingActions: clientPendingActions } = req.body;
 
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: 'Lista de mensagens inválida ou vazia.' });
@@ -5067,6 +5075,62 @@ app.post('/api/gemini/chat', authMiddleware, async (req, res) => {
   const now = new Date();
   const currentMonth = period?.month || (now.getMonth() + 1);
   const currentYear = period?.year || now.getFullYear();
+
+  // ---------------------------------------------------------------------------
+  // FASE 2 - CONFIRMACAO EXPLICITA DO USUARIO: unico caminho que grava.
+  // O cliente devolve as propostas que o usuario viu na tela; nada e executado
+  // sem esse confirmed=true com as propostas correspondentes.
+  // ---------------------------------------------------------------------------
+  if (confirmed === true) {
+    const rawList = Array.isArray(clientPendingActions) ? clientPendingActions.slice(0, 20) : [];
+    if (rawList.length === 0) {
+      return res.status(400).json({ error: 'Nenhuma acao pendente de confirmacao.' });
+    }
+
+    const normalized: GeminiPendingAction[] = [];
+    const errors: string[] = [];
+    for (const raw of rawList) {
+      try {
+        normalized.push(buildPendingAction(raw?.name, raw?.args));
+      } catch (e: any) {
+        errors.push(`Acao invalida ignorada: ${e.message}`);
+      }
+    }
+
+    const { executed, errors: execErrors } = executeConfirmedActions(
+      normalized,
+      db,
+      userId,
+      { month: currentMonth, year: currentYear },
+      saveDatabase
+    );
+    errors.push(...execErrors);
+
+    for (const item of executed) {
+      if (item.name === 'criar_transacao') {
+        dispatchDeskcommOutbound(userId, 'transaction.created', item.args);
+      } else if (item.name === 'liquidar_conta_pagar') {
+        dispatchDeskcommOutbound(userId, 'transaction.paid', item.args);
+      }
+    }
+
+    const linhas = executed.map(e => `• **${e.action.title}** — ${e.action.description}`);
+    let reply = executed.length > 0
+      ? `✅ **Confirmado! ${executed.length} ação(ões) gravada(s):**\n\n${linhas.join('\n')}`
+      : '⚠️ **Nenhuma ação foi gravada.**';
+    if (errors.length > 0) {
+      reply += `\n\n⚠️ Pendências: ${errors.join(' · ')}`;
+    }
+
+    return res.json({
+      success: true,
+      reply,
+      modelUsed: 'confirmacao-manual',
+      actionsExecuted: executed.map(e => e.action),
+      pendingActions: [],
+      errors: errors.length > 0 ? errors : undefined,
+    });
+  }
 
   // 1. Gather live authoritative user financial data
   const userAccounts = db.financial_accounts.filter(a => a.user_id === userId && a.is_active && !a.deleted_at);
@@ -5189,7 +5253,7 @@ ${comprasSummary}
 ${recentTxsSummary || 'Nenhuma transação recente.'}
 
 =============================================================================
-CRÍTICO - DIRETRIZES DE AUTONOMIA, ZERO DADOS FICTÍCIOS E PERGUNTAS NECESSÁRIAS:
+CRÍTICO - DIRETRIZES DE CONFIRMAÇÃO OBRIGATÓRIA, ZERO DADOS FICTÍCIOS E PERGUNTAS NECESSÁRIAS:
 =============================================================================
 
 REGRA 1 — PROIBIÇÃO ABSOLUTA DE DADOS FICTÍCIOS (NUNCA INVENTE NEM ALUCINE):
@@ -5211,10 +5275,11 @@ REGRA 2 — REALIZE AS PERGUNTAS NECESSÁRIAS PARA A TAREFA (ESCLARECIMENTO INTE
     -> Pergunte o valor teto mensal pretendido e qual categoria deseja limitar.
 - Faça perguntas curtas, amigáveis e objetivas, já oferecendo as opções reais do usuário para que ele responda facilmente em poucas palavras.
 
-REGRA 3 — EXECUÇÃO IMEDIATA E PRECISA QUANDO OS DADOS ESTIVEREM CLAROS:
-- Quando o usuário fornecer as informações necessárias (ex: "lance um almoço de R$ 45 no Pix na Conta Corrente" ou "pague a conta de energia elétrica de R$ 215,40"):
-  -> NÃO faça perguntas desnecessárias: execute a ferramenta correspondente IMEDIATAMENTE (Function Calling).
-  -> Confirme a execução de forma acolhedora, exibindo o valor exato em Reais (R$), a conta utilizada e o novo saldo ou status gerado.
+REGRA 3 — PROPOSTA SEMPRE, GRAVAÇÃO SÓ APÓS CONFIRMAÇÃO DO USUÁRIO:
+- Quando o usuário fornecer todas as informações (ex: "lance um almoço de R$ 45 no Pix na Conta Corrente" ou "pague a conta de energia elétrica de R$ 215,40"):
+  -> NÃO faça perguntas desnecessárias: prepare a ferramenta correspondente (Function Calling) com os dados exatos.
+  -> NADA é gravado automaticamente: o sistema apresenta a proposta na tela e só grava quando o usuário clica em Confirmar.
+  -> Descreva o que será gravado (valor exato em Reais, conta, data) e deixe claro que nada foi alterado ainda. Após a confirmação do usuário, informe o resultado com o novo saldo ou status gerado.
 
 REGRA 4 — FORMATO E COMUNICAÇÃO:
 - Seja sempre objetivo, acolhedor, profissional e encorajador.
@@ -5238,43 +5303,42 @@ REGRA 4 — FORMATO E COMUNICAÇÃO:
       parcelas: userParcelas as any,
     };
 
-    const actionsExecuted: ActionExecuted[] = [];
+    const actionsExecuted: ActionExecuted[] = []; // sem confirmação nunca recebe nada
+    const pendingActions: GeminiPendingAction[] = [];
+    const addPending = (toolName: any, args: any) => {
+      try {
+        const proposal = buildPendingAction(toolName, args, {
+          accounts: userAccounts,
+          categories: userCats,
+          payables: userPayables,
+        });
+        const duplicada = pendingActions.some(
+          p => p.name === proposal.name && JSON.stringify(p.args) === JSON.stringify(proposal.args)
+        );
+        if (!duplicada) pendingActions.push(proposal);
+      } catch (e: any) {
+        console.warn(`Gemini: proposta de ação ignorada (${String(toolName)}):`, e.message);
+      }
+    };
     const apiKey = process.env.GEMINI_API_KEY;
 
     // When API key is not configured or in local environment, evaluate dynamically with zero static text!
     if (!apiKey) {
       const dynamicResult = resolveDynamicFinancialQuery(lastUserMessage, dynamicContext);
       if (dynamicResult.actionToExecute) {
-        if (dynamicResult.actionToExecute.type === 'create_transaction') {
-          const outcome = dispatchAutonomousTool(
-            'criar_transacao',
-            dynamicResult.actionToExecute.params,
-            db,
-            userId,
-            { month: currentMonth, year: currentYear },
-            saveDatabase
-          );
-          actionsExecuted.push(outcome.action);
-          dispatchDeskcommOutbound(userId, 'transaction.created', dynamicResult.actionToExecute.params);
-        } else if (dynamicResult.actionToExecute.type === 'pay_payable') {
-          const outcome = dispatchAutonomousTool(
-            'liquidar_conta_a_pagar',
-            dynamicResult.actionToExecute.params,
-            db,
-            userId,
-            { month: currentMonth, year: currentYear },
-            saveDatabase
-          );
-          actionsExecuted.push(outcome.action);
-          dispatchDeskcommOutbound(userId, 'transaction.paid', dynamicResult.actionToExecute.params);
-        }
+        // Nada é gravado aqui: a ação vira proposta e depende da confirmação na tela.
+        addPending(
+          dynamicResult.actionToExecute.type === 'create_transaction' ? 'criar_transacao' : 'liquidar_conta_pagar',
+          dynamicActionArgsParaTool(dynamicResult.actionToExecute.type, dynamicResult.actionToExecute.params)
+        );
       }
 
       return res.json({
         success: true,
-        reply: dynamicResult.reply,
+        reply: pendingActions.length > 0 ? formatConfirmationRequest(pendingActions) : dynamicResult.reply,
         modelUsed: dynamicResult.modelUsed,
         actionsExecuted,
+        pendingActions,
       });
     }
 
@@ -5326,58 +5390,17 @@ REGRA 4 — FORMATO E COMUNICAÇÃO:
 
           const functionCalls = response.functionCalls;
           if (functionCalls && functionCalls.length > 0) {
-            const candidateContent = response.candidates?.[0]?.content;
-            if (candidateContent) {
-              currentContents.push(candidateContent);
-            }
-
-            const functionResponseParts: any[] = [];
+            // FASE 1 - nada é gravado: as chamadas viram propostas para o usuário confirmar.
             for (const call of functionCalls) {
               if (!call.name) continue;
-              try {
-                const outcome = dispatchAutonomousTool(
-                  call.name,
-                  call.args,
-                  db,
-                  userId,
-                  { month: currentMonth, year: currentYear },
-                  saveDatabase
-                );
-                actionsExecuted.push(outcome.action);
-
-                // Dispatch Outbound to Deskcomm CRM if transaction was created or paid
-                if (call.name === 'criar_transacao') {
-                  dispatchDeskcommOutbound(userId, 'transaction.created', call.args);
-                } else if (call.name === 'liquidar_conta_a_pagar') {
-                  dispatchDeskcommOutbound(userId, 'transaction.paid', call.args);
-                }
-
-                functionResponseParts.push({
-                  functionResponse: {
-                    id: call.id,
-                    name: call.name,
-                    response: { status: 'sucesso', message: outcome.result },
-                  },
-                });
-              } catch (actionErr: any) {
-                console.error(`Erro ao executar ferramenta ${call.name}:`, actionErr);
-                functionResponseParts.push({
-                  functionResponse: {
-                    id: call.id,
-                    name: call.name,
-                    response: { status: 'erro', message: actionErr.message || 'Falha ao executar ação' },
-                  },
-                });
-              }
+              addPending(call.name, call.args);
             }
 
-            currentContents.push({
-              role: 'user',
-              parts: functionResponseParts,
-            });
-
-            // Continue loop to let Gemini generate the conversational confirmation
-            continue;
+            if (pendingActions.length > 0) {
+              replyText = formatConfirmationRequest(pendingActions);
+              finalModelUsed = targetModel;
+            }
+            break;
           }
 
           if (response && response.text) {
@@ -5400,31 +5423,13 @@ REGRA 4 — FORMATO E COMUNICAÇÃO:
       // Dynamic semantic calculation directly from user's live database (zero static fiction!)
       const dynamicResult = resolveDynamicFinancialQuery(lastUserMessage, dynamicContext);
       if (dynamicResult.actionToExecute) {
-        if (dynamicResult.actionToExecute.type === 'create_transaction') {
-          const outcome = dispatchAutonomousTool(
-            'criar_transacao',
-            dynamicResult.actionToExecute.params,
-            db,
-            userId,
-            { month: currentMonth, year: currentYear },
-            saveDatabase
-          );
-          actionsExecuted.push(outcome.action);
-          dispatchDeskcommOutbound(userId, 'transaction.created', dynamicResult.actionToExecute.params);
-        } else if (dynamicResult.actionToExecute.type === 'pay_payable') {
-          const outcome = dispatchAutonomousTool(
-            'liquidar_conta_a_pagar',
-            dynamicResult.actionToExecute.params,
-            db,
-            userId,
-            { month: currentMonth, year: currentYear },
-            saveDatabase
-          );
-          actionsExecuted.push(outcome.action);
-          dispatchDeskcommOutbound(userId, 'transaction.paid', dynamicResult.actionToExecute.params);
-        }
+        // Sem confirmação não há gravação: a ação vira proposta para a tela.
+        addPending(
+          dynamicResult.actionToExecute.type === 'create_transaction' ? 'criar_transacao' : 'liquidar_conta_pagar',
+          dynamicActionArgsParaTool(dynamicResult.actionToExecute.type, dynamicResult.actionToExecute.params)
+        );
       }
-      replyText = dynamicResult.reply;
+      replyText = pendingActions.length > 0 ? formatConfirmationRequest(pendingActions) : dynamicResult.reply;
       finalModelUsed = dynamicResult.modelUsed;
     }
 
@@ -5433,6 +5438,7 @@ REGRA 4 — FORMATO E COMUNICAÇÃO:
       reply: replyText,
       modelUsed: finalModelUsed,
       actionsExecuted,
+      pendingActions,
     });
   } catch (err: any) {
     console.error('Erro na chamada do Gemini:', err);
