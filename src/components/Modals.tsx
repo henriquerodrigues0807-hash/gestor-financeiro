@@ -24,6 +24,7 @@ import {
   AccountType
 } from '../types/financial';
 import { parseCurrencyInput, formatCurrencyBRL } from '../utils/financialCalculations';
+import { lerTokenSalvoDoNavegador } from '../utils/authSession';
 import {
   isSupabaseConfigured,
   getSupabaseUrl,
@@ -1221,7 +1222,7 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({
   const loadStatus = async () => {
     setLoading(true);
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem('fin_token') : null;
+      const token = lerTokenSalvoDoNavegador();
       const r = await fetch('/api/financial/supabase/status', {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
@@ -1254,7 +1255,7 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({
     setBusy('push');
     setPushResult(null);
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem('fin_token') : null;
+      const token = lerTokenSalvoDoNavegador();
       const r = await fetch('/api/financial/supabase/push', {
         method: 'POST',
         headers: {

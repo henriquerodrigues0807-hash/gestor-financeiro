@@ -2,7 +2,13 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 import { UserProfile } from '../types/financial';
 import { getSupabase } from '../services/supabaseClient';
 import { financialService } from '../services/financialService';
-import { deveRemoverToken, deveIgnorarTokenSalvo } from '../utils/authSession';
+import {
+  deveRemoverToken,
+  deveIgnorarTokenSalvo,
+  lerTokenSalvoDoNavegador,
+  gravarTokenDoNavegador,
+  apagarTokenDoNavegador,
+} from '../utils/authSession';
 
 interface User {
   id: string;
@@ -28,9 +34,7 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [token, setToken] = useState<string | null>(() => {
-    return typeof window !== 'undefined' ? localStorage.getItem('fin_token') : null;
-  });
+  const [token, setToken] = useState<string | null>(() => lerTokenSalvoDoNavegador());
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   const establishSupabaseSession = async (accessToken: string) => {
@@ -44,7 +48,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(data.error || 'Não foi possível iniciar a sessão no aplicativo.');
     }
 
-    localStorage.setItem('fin_token', data.token);
+    gravarTokenDoNavegador(data.token);
     setToken(data.token);
     setUser(data.user);
     setProfile(data.profile);
@@ -54,7 +58,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Restore an existing app session without silently signing in a demo user.
   useEffect(() => {
     async function initAuth() {
-      const savedToken = typeof window !== 'undefined' ? localStorage.getItem('fin_token') : null;
+      const savedToken = lerTokenSalvoDoNavegador();
 
       // Descarta só quando não há token. Um token presente veio de um login
       // autenticado e é confirmado por /api/auth/me abaixo. O guard antigo
@@ -96,7 +100,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (deveRemoverToken(status)) {
-        localStorage.removeItem('fin_token');
+        apagarTokenDoNavegador();
         setToken(null);
       } else if (status !== 200) {
         // Banco indisponível: o token continua salvo e a próxima carga da
@@ -144,7 +148,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw new Error(data.error || 'Falha ao autenticar.');
       }
 
-      localStorage.setItem('fin_token', data.token);
+      gravarTokenDoNavegador(data.token);
       setToken(data.token);
       setUser(data.user);
       setProfile(data.profile);
@@ -183,7 +187,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw new Error(data.error || 'Falha ao realizar cadastro.');
       }
 
-      localStorage.setItem('fin_token', data.token);
+      gravarTokenDoNavegador(data.token);
       setToken(data.token);
       setUser(data.user);
       setProfile(data.profile);
@@ -235,7 +239,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = () => {
     void getSupabase()?.auth.signOut();
-    localStorage.removeItem('fin_token');
+    apagarTokenDoNavegador();
     setToken(null);
     setUser(null);
     setProfile(null);

@@ -26,3 +26,88 @@ export const LEGACY_DEFAULT_TOKEN = 'f3c8913a-68e5-40be-bfd9-f4d5da9c482f';
 export function deveIgnorarTokenSalvo(opcoes: { token: string | null }): boolean {
   return !opcoes.token;
 }
+
+// ---------------------------------------------------------------------------
+// "Lembrar-me" na tela de login
+// ---------------------------------------------------------------------------
+// Marcado (padrão): o token fica no localStorage e a sessão sobrevive a
+// recarregar a página e a fechar o navegador.
+// Desmarcado: o token fica no sessionStorage — vale só para esta aba e some
+// quando a aba é fechada.
+// A preferência do checkbox fica guardada para a próxima vez.
+
+export const CHAVE_TOKEN_PERMANENTE = 'fin_token';
+export const CHAVE_TOKEN_ABA = 'fin_token_aba';
+export const CHAVE_LEMBRAR_ME = 'fin_lembrar_me';
+
+export interface StorageLike {
+  getItem(chave: string): string | null;
+  setItem(chave: string, valor: string): void;
+  removeItem(chave: string): void;
+}
+
+export function gravarTokenSessao(
+  permanente: StorageLike,
+  aba: StorageLike,
+  token: string,
+  lembrar: boolean
+): void {
+  if (lembrar) {
+    permanente.setItem(CHAVE_TOKEN_PERMANENTE, token);
+    aba.removeItem(CHAVE_TOKEN_ABA);
+  } else {
+    aba.setItem(CHAVE_TOKEN_ABA, token);
+    permanente.removeItem(CHAVE_TOKEN_PERMANENTE);
+  }
+}
+
+export function lerTokenSalvo(permanente: StorageLike, aba: StorageLike): string | null {
+  return permanente.getItem(CHAVE_TOKEN_PERMANENTE) || aba.getItem(CHAVE_TOKEN_ABA) || null;
+}
+
+export function apagarTokenSessao(permanente: StorageLike, aba: StorageLike): void {
+  permanente.removeItem(CHAVE_TOKEN_PERMANENTE);
+  aba.removeItem(CHAVE_TOKEN_ABA);
+}
+
+// Preferência do checkbox: guardada no localStorage (por usuário do navegador),
+// sempre presente por padrão para não mudar o comportamento de quem já entra.
+export function lerLembrarMe(permanente: StorageLike): boolean {
+  return permanente.getItem(CHAVE_LEMBRAR_ME) !== '0';
+}
+
+export function salvarLembrarMe(permanente: StorageLike, lembrar: boolean): void {
+  permanente.setItem(CHAVE_LEMBRAR_ME, lembrar ? '1' : '0');
+}
+
+// Acesso aos dois armazenamentos do navegador (nulo fora do browser, em teste).
+export function storagesDoNavegador(): { permanente: StorageLike; aba: StorageLike } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    if (!window.localStorage || !window.sessionStorage) return null;
+    return { permanente: window.localStorage, aba: window.sessionStorage };
+  } catch {
+    // modo privado com armazenamento bloqueado
+    return null;
+  }
+}
+
+// Atalhos para o resto do app: leem/gravam a sessão no lugar certo sem cada
+// chamada precisar conhecer as duas chaves.
+export function lerTokenSalvoDoNavegador(): string | null {
+  const s = storagesDoNavegador();
+  return s ? lerTokenSalvo(s.permanente, s.aba) : null;
+}
+
+export function gravarTokenDoNavegador(token: string, lembrar?: boolean): void {
+  const s = storagesDoNavegador();
+  if (!s) return;
+  const prefereLembrar = lembrar ?? lerLembrarMe(s.permanente);
+  gravarTokenSessao(s.permanente, s.aba, token, prefereLembrar);
+}
+
+export function apagarTokenDoNavegador(): void {
+  const s = storagesDoNavegador();
+  if (!s) return;
+  apagarTokenSessao(s.permanente, s.aba);
+}

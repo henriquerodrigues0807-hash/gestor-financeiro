@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { isSupabaseConfigured } from '../services/supabaseClient';
+import { lerLembrarMe, salvarLembrarMe, storagesDoNavegador } from '../utils/authSession';
 
 const PENDING_CONFIRMATION_EMAIL = 'fin_pending_confirmation_email';
 
@@ -39,6 +40,12 @@ export const AuthView: React.FC = () => {
     typeof window !== 'undefined' && Boolean(sessionStorage.getItem(PENDING_CONFIRMATION_EMAIL))
   );
   const [isResendingConfirmation, setIsResendingConfirmation] = useState(false);
+  // "Lembrar-me": marcado (padrão) a sessão fica salva no navegador; desmarcado
+  // vale só para esta aba. A preferência é guardada para a próxima entrada.
+  const [lembrar, setLembrar] = useState(() => {
+    const s = storagesDoNavegador();
+    return s ? lerLembrarMe(s.permanente) : true;
+  });
 
   const handleResendConfirmation = async () => {
     setIsResendingConfirmation(true);
@@ -106,6 +113,8 @@ export const AuthView: React.FC = () => {
 
       setIsSubmitting(true);
       try {
+        const s = storagesDoNavegador();
+        if (s) salvarLembrarMe(s.permanente, lembrar);
         await login(email.trim(), password);
         sessionStorage.removeItem(PENDING_CONFIRMATION_EMAIL);
         setConfirmationPending(false);
@@ -343,6 +352,22 @@ export const AuthView: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {mode === 'login' && (
+            <label className="flex items-start gap-2 cursor-pointer select-none pt-0.5">
+              <input
+                type="checkbox"
+                checked={lembrar}
+                onChange={(e) => setLembrar(e.target.checked)}
+                className="w-4 h-4 mt-px accent-[#a3e635] cursor-pointer"
+              />
+              <span className="text-[11px] text-slate-400 leading-relaxed">
+                <strong className="text-slate-300 font-semibold">Lembrar-me</strong> — manter minha
+                sessão salva neste navegador, sem digitar de novo. Desmarcado, a sessão vale só
+                nesta aba.
+              </span>
+            </label>
+          )}
 
           {mode === 'register' && (
             <div className="space-y-1.5">

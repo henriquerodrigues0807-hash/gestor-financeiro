@@ -1,6 +1,33 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deveRemoverToken, deveIgnorarTokenSalvo, LEGACY_DEFAULT_TOKEN } from './authSession';
+import {
+  deveRemoverToken,
+  deveIgnorarTokenSalvo,
+  LEGACY_DEFAULT_TOKEN,
+  gravarTokenSessao,
+  lerTokenSalvo,
+  apagarTokenSessao,
+  lerLembrarMe,
+  salvarLembrarMe,
+  CHAVE_TOKEN_PERMANENTE,
+  CHAVE_TOKEN_ABA,
+  CHAVE_LEMBRAR_ME,
+  StorageLike,
+} from './authSession';
+
+function storageFake(): StorageLike & { dados: Record<string, string> } {
+  const dados: Record<string, string> = {};
+  return {
+    dados,
+    getItem: (chave: string) => (chave in dados ? dados[chave] : null),
+    setItem: (chave: string, valor: string) => {
+      dados[chave] = valor;
+    },
+    removeItem: (chave: string) => {
+      delete dados[chave];
+    },
+  };
+}
 
 test('authSession: só um 401 definitivo apaga a sessão salva', () => {
   assert.equal(deveRemoverToken(401), true, '401 = sessão realmente inválida, apaga');
@@ -31,4 +58,43 @@ test('authSession: o guard do token legado não derruba mais a sessão de quem e
 
   // Sem token salvo não há o que restaurar.
   assert.equal(deveIgnorarTokenSalvo({ token: null }), true);
+});
+
+test('authSession: Lembrar-me guarda a sessão no navegador; sem ele, só nesta aba', () => {
+  const permanente = storageFake();
+  const aba = storageFake();
+
+  // Marcado (padrão): token no localStorage e a aba fica limpa
+  gravarTokenSessao(permanente, aba, 'token-1', true);
+  assert.equal(permanente.getItem(CHAVE_TOKEN_PERMANENTE), 'token-1');
+  assert.equal(aba.getItem(CHAVE_TOKEN_ABA), null);
+
+  // Desmarcado: token no sessionStorage e o permanente é limpo
+  gravarTokenSessao(permanente, aba, 'token-2', false);
+  assert.equal(aba.getItem(CHAVE_TOKEN_ABA), 'token-2');
+  assert.equal(permanente.getItem(CHAVE_TOKEN_PERMANENTE), null);
+
+  // A leitura acha nos dois lugares (permanente primeiro)
+  assert.equal(lerTokenSalvo(permanente, aba), 'token-2');
+  gravarTokenSessao(permanente, aba, 'token-3', true);
+  assert.equal(lerTokenSalvo(permanente, aba), 'token-3');
+
+  // Sair da conta limpa os dois lugares
+  apagarTokenSessao(permanente, aba);
+  assert.equal(lerTokenSalvo(permanente, aba), null);
+});
+
+test('authSession: preferência do Lembrar-me fica guardada e vem marcada por padrão', () => {
+  const permanente = storageFake();
+
+  assert.equal(lerLembrarMe(permanente), true, 'sem preferência salva, vem marcado');
+  assert.equal(permanente.getItem(CHAVE_LEMBRAR_ME), null);
+
+  salvarLembrarMe(permanente, false);
+  assert.equal(lerLembrarMe(permanente), false);
+  assert.equal(permanente.getItem(CHAVE_LEMBRAR_ME), '0');
+
+  salvarLembrarMe(permanente, true);
+  assert.equal(lerLembrarMe(permanente), true);
+  assert.equal(permanente.getItem(CHAVE_LEMBRAR_ME), '1');
 });

@@ -12,6 +12,7 @@ import {
   Parcela
 } from '../types/financial';
 import { McpSchedule } from '../types/deskcomm';
+import { lerTokenSalvoDoNavegador } from '../utils/authSession';
 
 class FinancialService {
   private supabaseSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -19,7 +20,7 @@ class FinancialService {
   private supabaseSyncPending = false;
 
   private getAuthHeader(): Record<string, string> {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('fin_token') : null;
+    const token = lerTokenSalvoDoNavegador();
     return token ? { Authorization: `Bearer ${token}` } : {};
   }
 
@@ -46,7 +47,7 @@ class FinancialService {
   }
 
   private scheduleSupabaseSync(): void {
-    if (typeof window === 'undefined' || !localStorage.getItem('fin_token')) return;
+    if (typeof window === 'undefined' || !lerTokenSalvoDoNavegador()) return;
     if (this.supabaseSyncTimer) clearTimeout(this.supabaseSyncTimer);
     this.supabaseSyncTimer = setTimeout(() => {
       this.supabaseSyncTimer = null;
@@ -60,7 +61,7 @@ class FinancialService {
       return;
     }
 
-    const token = localStorage.getItem('fin_token');
+    const token = lerTokenSalvoDoNavegador();
     if (!token) return;
 
     this.supabaseSyncInFlight = true;
