@@ -2,7 +2,7 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 import { UserProfile } from '../types/financial';
 import { getSupabase } from '../services/supabaseClient';
 import { financialService } from '../services/financialService';
-import { deveRemoverToken } from '../utils/authSession';
+import { deveRemoverToken, deveIgnorarTokenSalvo } from '../utils/authSession';
 
 interface User {
   id: string;
@@ -55,10 +55,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     async function initAuth() {
       const savedToken = typeof window !== 'undefined' ? localStorage.getItem('fin_token') : null;
-      const legacyDefaultToken = 'f3c8913a-68e5-40be-bfd9-f4d5da9c482f';
 
-      if (!savedToken || savedToken === legacyDefaultToken) {
-        localStorage.removeItem('fin_token');
+      // Descarta só quando não há token. Um token presente veio de um login
+      // autenticado e é confirmado por /api/auth/me abaixo. O guard antigo
+      // rejeitava o id da conta semente — que na produção É a conta do dono,
+      // porque o vínculo do Supabase devolve o usuário do e-mail dele — e por
+      // isso todo reload derrubava a sessão dele na tela de login.
+      if (deveIgnorarTokenSalvo({ token: savedToken })) {
         setToken(null);
         setIsLoading(false);
         return;
